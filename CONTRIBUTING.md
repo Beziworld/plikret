@@ -4,7 +4,7 @@ Issues are welcome in Polish and English. Code, comments and commit messages are
 
 ## Building
 
-You need Windows 10 or 11 and stable [Rust](https://rustup.rs) with the MSVC tools. The installer also needs [Inno Setup 6](https://jrsoftware.org/isdl.php).
+You need Windows 10 or 11 and [Rust](https://rustup.rs) 1.97.1 or newer with the MSVC tools. The installer also needs [Inno Setup 6](https://jrsoftware.org/isdl.php).
 
 ```
 cargo run -p plikret-app
@@ -30,12 +30,14 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
+GitHub checks the code with Rust 1.97.1. A newer clippy may report additional problems.
+
 The tests start their own servers on `127.0.0.1` and never connect to saved profiles.
 
-SFTP tests need `sshd.exe`, which Git for Windows contains only up to version 2.45. With a newer Git, install `openssh` in [MSYS2](https://www.msys2.org) and point the tests to it:
+SFTP tests need `sshd.exe`, which Git for Windows contains only up to version 2.45. With a newer Git, this script unpacks a portable copy into `target` and the variable points the tests to it:
 
 ```
-$env:PLIKRET_TEST_SSH = 'C:\msys64\usr'
+$env:PLIKRET_TEST_SSH = ./.github/ssh-server.ps1
 ```
 
 ## Rules for changes

@@ -12,10 +12,10 @@ pub fn temp() -> TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
-/// Program from the directory `usr` of Git for Windows or MSYS2.
+/// Program from the directory `usr` of Git for Windows.
 ///
 /// Git for Windows contains the server only up to version 2.45. With a newer
-/// one, `PLIKRET_TEST_SSH` has to point to another copy, such as `C:\msys64\usr`.
+/// one, `PLIKRET_TEST_SSH` has to point to another copy.
 pub fn git(program: &str) -> PathBuf {
     let place = std::env::var_os("PLIKRET_TEST_SSH").unwrap_or_else(|| r"C:\Program Files\Git\usr".into());
     Path::new(&place).join(program)
@@ -41,6 +41,9 @@ impl Drop for SshServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!("sshd: {}", std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default());
+        }
     }
 }
 

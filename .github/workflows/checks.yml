@@ -9,6 +9,8 @@ permissions:
   contents: read
 
 env:
+  # The same version checks the code here and on the computers of developers.
+  RUSTUP_TOOLCHAIN: 1.97.1
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
 
@@ -17,7 +19,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy,rustfmt
       - run: cargo fmt --check
       - uses: actions/cache@v4
         with:
@@ -31,7 +33,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
       - uses: actions/cache@v4
         with:
           path: |
@@ -39,9 +41,7 @@ jobs:
             target
           key: test-${{ hashFiles('Cargo.lock') }}
       # Git for Windows no longer contains the server.
-      - name: Install the SSH server for tests
+      - name: Prepare the SSH server for tests
         shell: pwsh
-        run: C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed openssh
+        run: '"PLIKRET_TEST_SSH=$(./.github/ssh-server.ps1)" >> $env:GITHUB_ENV'
       - run: cargo test --locked --workspace --no-fail-fast
-        env:
-          PLIKRET_TEST_SSH: C:\msys64\usr

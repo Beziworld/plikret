@@ -204,7 +204,7 @@ impl Painter {
                     if part.top < part.bottom
                         && let Some(texture) = self.textures.get(&mesh.texture_id)
                     {
-                        for corners in mesh.indices.chunks_exact(3) {
+                        for corners in mesh.indices.as_chunks::<3>().0 {
                             let corners = [0, 1, 2].map(|i| mesh.vertices[corners[i] as usize]);
                             triangle(&mut strip, part, corners, scale, texture);
                         }
@@ -234,7 +234,7 @@ fn digests(meshes: &[(Area, &Mesh)], height: usize, scale: f32, background: u32)
             TextureId::User(id) => !id,
         };
         let start = [area.left, area.top, area.right, area.bottom].iter().fold(texture, |d, v| mix(d, *v as u64));
-        for corners in mesh.indices.chunks_exact(3) {
+        for corners in mesh.indices.as_chunks::<3>().0 {
             let mut digest = start;
             let (mut top, mut bottom) = (f32::MAX, f32::MIN);
             for index in corners {

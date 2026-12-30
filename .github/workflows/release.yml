@@ -12,6 +12,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+
 jobs:
   release:
     runs-on: windows-latest
@@ -25,13 +28,11 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ($env:GITHUB_REF_NAME -ne "v$version") { throw "The tag $env:GITHUB_REF_NAME does not match version $version" }
-      - run: rustup toolchain install stable --profile minimal
-      - name: Install the SSH server for tests
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Prepare the SSH server for tests
         shell: pwsh
-        run: C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed openssh
+        run: '"PLIKRET_TEST_SSH=$(./.github/ssh-server.ps1)" >> $env:GITHUB_ENV'
       - run: cargo test --locked --workspace
-        env:
-          PLIKRET_TEST_SSH: C:\msys64\usr
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --no-progress -y

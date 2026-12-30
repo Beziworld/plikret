@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use eframe::egui::{
+use egui::{
     self, Color32, CursorIcon, FontId, Pos2, Rect, Response, Role, ScrollArea, Sense, Shape, Stroke, Ui, WidgetInfo,
     pos2, vec2,
 };

@@ -50,7 +50,7 @@ impl State {
         }
     }
 
-    pub fn look(self, p: &Palette) -> (Icon, eframe::egui::Color32) {
+    pub fn look(self, p: &Palette) -> (Icon, egui::Color32) {
         match self {
             Self::OnlyHere => (Icon::CirclePlus, p.accent),
             Self::Newer => (Icon::CircleArrowUp, p.info),

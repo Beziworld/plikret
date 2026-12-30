@@ -1,6 +1,7 @@
 //! Real servers running on this computer with generated data.
 #![allow(dead_code)]
 
+pub mod relay;
 mod ssh;
 
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ use plikret_core::vault::Vault;
 use plikret_core::{Error, Result};
 use plikret_net::backend::{Context, Credentials, Nobody};
 use plikret_net::hub::{Access, Hub};
+use plikret_net::proxy::Network;
 use plikret_net::queue::Queue;
 use plikret_net::trust::HostTrust;
 use plikret_net::{Backend, local};
@@ -55,7 +57,7 @@ impl Trust {
 }
 
 pub fn context(trust: Arc<Trust>) -> Context {
-    Context { trust, operator: Arc::new(Nobody) }
+    Context { trust, operator: Arc::new(Nobody), network: Network::default() }
 }
 
 pub fn password(text: &str) -> Credentials {
@@ -116,6 +118,29 @@ impl FtpServer {
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { server.listen_with_listener(listener).await.unwrap() });
         Self { dir, address, task }
+    }
+
+    /// Server without encryption that accepts only one way of opening data
+    /// connections.
+    pub async fn plain(mode: libunftp::options::ActivePassiveMode) -> Self {
+        let dir = temp();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let server = libunftp::ServerBuilder::with_authenticator(
+            Box::new(move || unftp_sbe_fs::Filesystem::new(root.clone()).unwrap()),
+            Arc::new(Users),
+        )
+        .active_passive_mode(mode)
+        .build()
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { server.listen_with_listener(listener).await.unwrap() });
+        Self { dir, address, task }
+    }
+
+    pub fn plain_profile(&self) -> Profile {
+        Profile { protocol: Protocol::Ftp, ..self.profile() }
     }
 
     pub fn profile(&self) -> Profile {

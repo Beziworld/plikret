@@ -32,6 +32,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::http::describe;
+use crate::proxy::Network;
 
 /// Page with all releases, shown to the user.
 pub const PAGE: &str = "https://github.com/Beziworld/plikret/releases";
@@ -99,6 +100,7 @@ pub fn signed(description: &[u8]) -> Vec<u8> {
 pub struct Channel {
     pub address: String,
     pub keys: Vec<Vec<u8>>,
+    pub network: Network,
 }
 
 fn keys(text: &str) -> Vec<Vec<u8>> {
@@ -109,9 +111,9 @@ impl Channel {
     pub fn official() -> Self {
         #[cfg(feature = "local-updates")]
         if let (Ok(address), Ok(key)) = (std::env::var("PLIKRET_UPDATE_URL"), std::env::var("PLIKRET_UPDATE_KEY")) {
-            return Self { address, keys: keys(&key) };
+            return Self { address, keys: keys(&key), network: Network::default() };
         }
-        Self { address: LATEST.into(), keys: keys(KEYS) }
+        Self { address: LATEST.into(), keys: keys(KEYS), network: Network::default() }
     }
 
     fn verify(&self, description: &[u8], signature: &[u8]) -> Result<Release> {
@@ -144,14 +146,13 @@ impl Channel {
                 attempt.stop()
             }
         });
-        reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .redirect(follow)
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(60))
-            .user_agent("Plikret")
-            .build()
-            .map_err(|e| describe(&e))
+            .user_agent("Plikret");
+        self.network.apply(client)?.build().map_err(|e| describe(&e))
     }
 
     async fn get(&self, name: &str) -> Result<reqwest::Response> {
@@ -205,6 +206,12 @@ impl Updater {
     pub fn of_this_program() -> Result<Self> {
         let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| Error::invalid(e.to_string()))?;
         Ok(Self::new(plikret_core::location::install_dir()?, current, Channel::official()))
+    }
+
+    /// Downloads releases through the proxy of the program.
+    pub fn through(mut self, network: Network) -> Self {
+        self.channel.network = network;
+        self
     }
 
     pub fn current(&self) -> &Version {
@@ -546,7 +553,11 @@ mod tests {
             let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
             let key = Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
             let files = Files::default();
-            let channel = Channel { address: serve(files.clone()), keys: vec![key.public_key().as_ref().to_vec()] };
+            let channel = Channel {
+                address: serve(files.clone()),
+                keys: vec![key.public_key().as_ref().to_vec()],
+                network: Network::default(),
+            };
             let updater = Updater::new(dir.path().to_path_buf(), Version::new(1, 0, 0), channel);
             Self { dir, files, key, updater }
         }

@@ -8,7 +8,12 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use plikret_core::model::{Entry, Profile};
 use plikret_core::{Error, Result, msg};
+use russh::Channel;
+use russh::client::Msg;
 use zeroize::Zeroizing;
+
+use crate::proxy::Network;
+use crate::shell;
 
 /// Limit for operations that do not carry file content.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -25,6 +30,8 @@ pub struct Capabilities {
     pub server_copy: bool,
     /// The server can compute a content digest.
     pub checksum: bool,
+    /// Line endings can be converted during a transfer.
+    pub text: bool,
 }
 
 /// Sequential reader of remote content.
@@ -64,6 +71,16 @@ pub trait Backend: Send + Sync {
     /// Opens a file for writing at `offset`; zero replaces existing content.
     async fn write(&self, path: &str, offset: u64, size: u64) -> Result<Box<dyn Sink>>;
 
+    /// Reads a text file with line endings of this computer.
+    async fn read_text(&self, path: &str) -> Result<Box<dyn Source>> {
+        self.read(path, 0).await
+    }
+
+    /// Writes a text file, leaving its line endings to the server.
+    async fn write_text(&self, path: &str, size: u64) -> Result<Box<dyn Sink>> {
+        self.write(path, 0, size).await
+    }
+
     async fn mkdir(&self, path: &str) -> Result<()>;
     async fn remove_file(&self, path: &str) -> Result<()>;
 
@@ -94,6 +111,16 @@ pub trait Backend: Send + Sync {
     /// Temporary public link to a single file.
     async fn presign(&self, _path: &str, _valid: Duration) -> Result<String> {
         Err(Error::Unsupported(msg!("feature.link")))
+    }
+
+    /// Opens a terminal with a shell, together with its first output.
+    async fn shell(&self, _size: shell::Size) -> Result<(Channel<Msg>, Vec<Bytes>)> {
+        Err(Error::Unsupported(msg!("feature.shell")))
+    }
+
+    /// Tells the server that the connection is still needed.
+    async fn keep_alive(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Whether the connection can serve another operation.
@@ -138,19 +165,9 @@ impl Operator for Nobody {
 pub struct Context {
     pub trust: Arc<dyn crate::trust::HostTrust>,
     pub operator: Arc<dyn Operator>,
+    pub network: Network,
 }
 
 pub(crate) async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(TIMEOUT, work).await.unwrap_or_else(|_| Err(Error::Connection(msg!("net.timeout"))))
-}
-
-pub(crate) async fn tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
-    timed(async {
-        let stream = tokio::net::TcpStream::connect((host, port))
-            .await
-            .map_err(|e| Error::Connection(format!("{host}:{port}: {e}").into()))?;
-        stream.set_nodelay(true)?;
-        Ok(stream)
-    })
-    .await
 }

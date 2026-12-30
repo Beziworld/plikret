@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::connection::FtpMode;
 use crate::i18n::Message;
 use crate::plan::{ActionKind, Revision};
 use crate::rules::RuleSet;
@@ -136,6 +137,12 @@ pub struct Profile {
     /// Upload bandwidth limit in KiB/s; zero means unlimited.
     #[serde(default)]
     pub limit_kib: u32,
+    /// Side that opens data connections of FTP.
+    #[serde(default)]
+    pub ftp_mode: FtpMode,
+    /// Connects directly even when the program uses a proxy.
+    #[serde(default)]
+    pub bypass_proxy: bool,
     #[serde(default)]
     pub s3: S3Options,
     #[serde(default)]
@@ -163,6 +170,8 @@ impl Profile {
             max_connections: None,
             jump: None,
             limit_kib: 0,
+            ftp_mode: FtpMode::default(),
+            bypass_proxy: false,
             s3: S3Options::default(),
             notes: String::new(),
         }
@@ -431,6 +440,12 @@ pub struct Transfer {
     pub attempts: u32,
     pub verification: Verification,
     pub verify_content: bool,
+    /// Converts line endings during an FTP transfer.
+    #[serde(default)]
+    pub text: bool,
+    /// Continues the existing target, which holds the beginning of the source.
+    #[serde(default)]
+    pub append: bool,
     pub backup: Option<Uuid>,
     pub error: Option<Message>,
     /// Exit code matching `error`.
@@ -458,6 +473,8 @@ impl Transfer {
             attempts: 0,
             verification: Verification::None,
             verify_content: false,
+            text: false,
+            append: false,
             backup: None,
             error: None,
             code: None,

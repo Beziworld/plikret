@@ -1,4 +1,4 @@
-//! OpenSSH server from Git for Windows, started for a single test.
+//! OpenSSH server started for a single test.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,11 +12,16 @@ pub fn temp() -> TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
+/// Program from the directory `usr` of Git for Windows or MSYS2.
+///
+/// Git for Windows contains the server only up to version 2.45. With a newer
+/// one, `PLIKRET_TEST_SSH` has to point to another copy, such as `C:\msys64\usr`.
 pub fn git(program: &str) -> PathBuf {
-    Path::new(r"C:\Program Files\Git\usr").join(program)
+    let place = std::env::var_os("PLIKRET_TEST_SSH").unwrap_or_else(|| r"C:\Program Files\Git\usr".into());
+    Path::new(&place).join(program)
 }
 
-/// Path in the notation of the SSH server from Git for Windows.
+/// Path in the notation of the SSH server.
 pub fn unix(path: &Path) -> String {
     let text = local::from_native(path);
     match text.split_once(":/") {
@@ -78,7 +83,7 @@ impl SshServer {
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
-            .unwrap();
+            .expect("sshd.exe is missing, see PLIKRET_TEST_SSH in CONTRIBUTING.md");
         for _ in 0..100 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 return child;

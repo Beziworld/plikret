@@ -5,9 +5,11 @@
 
 #[macro_use]
 pub mod i18n;
+pub mod connection;
 pub mod error;
 pub mod exchange;
 pub mod location;
+pub mod manner;
 pub mod model;
 pub mod path;
 pub mod plan;

@@ -3,19 +3,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use eframe::egui::{
+use egui::{
     self, Align, CursorIcon, FontId, Layout, Rect, Role, ScrollArea, Sense, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
-use plikret_core::model::{Event, Overwrite, Transfer, TransferState};
+use plikret_core::model::{Event, Location, Overwrite, Profile, Transfer, TransferState};
 use plikret_core::t;
 use plikret_core::text::{printable, size};
 use uuid::Uuid;
 
 use crate::Action;
 use crate::commands::Do;
+use crate::editing::Editing;
 use crate::engine::Engine;
 use crate::files::file_icon;
 use crate::icons::Icon;
+use crate::terminal::Terminals;
 use crate::theme::{palette, semibold};
 use crate::widgets::{cell, cell_with, focus_ring, icon, icon_button, local_time, menu_item, progress};
 
@@ -42,10 +44,13 @@ pub enum Tab {
     Queue,
     Finished,
     Problems,
+    Edited,
+    Terminal,
     Journal,
 }
 
 impl Tab {
+    #[cfg(test)]
     const TRANSFERS: [Self; 3] = [Self::Queue, Self::Finished, Self::Problems];
 
     fn contains(self, state: TransferState) -> bool {
@@ -55,7 +60,7 @@ impl Tab {
             Self::Queue => active && !problem,
             Self::Problems => problem,
             Self::Finished => !active && !problem,
-            Self::Journal => false,
+            Self::Edited | Self::Terminal | Self::Journal => false,
         }
     }
 }
@@ -148,14 +153,30 @@ impl Transfers {
         })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, engine: &Engine, events: &[Event], open: bool, actions: &mut Vec<Action>) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Engine,
+        (events, editing, profiles): (&[Event], &Editing, &[Profile]),
+        (terminals, offer, free): (&mut Terminals, Option<(&Profile, &Location)>, bool),
+        open: bool,
+        actions: &mut Vec<Action>,
+    ) {
         ui.spacing_mut().item_spacing.y = 0.0;
-        self.tabs(ui, open, actions);
+        self.tabs(ui, (editing.count(), terminals.count()), open, actions);
         if !open {
             return;
         }
         if self.tab == Tab::Journal {
             journal(ui, events);
+            return;
+        }
+        if self.tab == Tab::Edited {
+            editing.show(ui, profiles, actions);
+            return;
+        }
+        if self.tab == Tab::Terminal {
+            terminals.show(ui, offer, free, actions);
             return;
         }
         let shown: Vec<usize> = (0..self.list.len()).filter(|&i| self.tab.contains(self.list[i].state)).collect();
@@ -176,7 +197,7 @@ impl Transfers {
         });
     }
 
-    fn tabs(&mut self, ui: &mut Ui, open: bool, actions: &mut Vec<Action>) {
+    fn tabs(&mut self, ui: &mut Ui, (edited, sessions): (usize, usize), open: bool, actions: &mut Vec<Action>) {
         let p = palette(ui.ctx());
         let bar = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), TABS));
         ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.soft));
@@ -190,10 +211,16 @@ impl Transfers {
             (Tab::Queue, t!("app.queue_view")),
             (Tab::Finished, t!("app.finished")),
             (Tab::Problems, t!("app.problems")),
+            (Tab::Edited, t!("app.edited")),
+            (Tab::Terminal, t!("app.terminal")),
             (Tab::Journal, t!("app.journal")),
         ];
         for (tab, name) in names {
-            let number = if Tab::TRANSFERS.contains(&tab) { count(tab) } else { 0 };
+            let number = match tab {
+                Tab::Edited => edited,
+                Tab::Terminal => sessions,
+                _ => count(tab),
+            };
             let active = open && self.tab == tab;
             let warns = tab == Tab::Problems && number > 0;
             let text = if number > 0 { format!("{name}  {number}") } else { name };

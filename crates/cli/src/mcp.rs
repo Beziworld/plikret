@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use plikret_core::manner::Manner;
 use plikret_core::model::{AgentAccess, EntryKind, Location, Profile, Target};
 use plikret_core::plan::{ActionKind, Options, Plan};
 use plikret_core::rules::is_sensitive;
@@ -445,7 +446,7 @@ impl Server {
         replace: bool,
     ) -> Result<(Plan, Vec<String>)> {
         let from_server = source.profile.is_some();
-        let mut plan = files::prepare(&self.session, source, target, names).await?;
+        let mut plan = files::prepare(&self.session, source, target, names, &Manner::default()).await?;
         let mut withheld = Vec::new();
         if from_server {
             plan.actions.retain(|a| {

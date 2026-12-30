@@ -2,11 +2,12 @@
 
 use std::sync::atomic::Ordering;
 
-use eframe::egui::{
+use egui::epaint::StrokeKind;
+use egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, PointerButton, Rect, ResizeDirection, RichText,
     Role, Sense, Stroke, TextureHandle, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
 };
-use eframe::epaint::StrokeKind;
+use plikret_core::manner::TransferType;
 use plikret_core::t;
 
 use crate::View;
@@ -21,15 +22,20 @@ const CONTROL: f32 = 44.0;
 /// Width of the edge that resizes a window without a system frame.
 const EDGE: f32 = 5.0;
 
+/// Reads a bundled picture: its size and colours.
+pub fn picture(bytes: &[u8]) -> Option<([u32; 2], Vec<u8>)> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?.into_rgba8();
+    Some((image.dimensions().into(), image.into_raw()))
+}
+
 pub fn logo(ctx: &egui::Context) -> Option<TextureHandle> {
-    let image = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo-small.png")).ok()?;
-    let size = [image.width as usize, image.height as usize];
-    let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
+    let (size, rgba) = picture(include_bytes!("../assets/logo-small.png"))?;
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(size.map(|s| s as usize), &rgba);
     Some(ctx.load_texture("logo", pixels, egui::TextureOptions::LINEAR))
 }
 
 /// Draws the title bar and returns the chosen command.
-pub fn title_bar(ui: &mut Ui, logo: Option<&TextureHandle>) -> Option<Do> {
+pub fn title_bar(ui: &mut Ui, logo: Option<&TextureHandle>, types: TransferType) -> Option<Do> {
     let p = palette(ui.ctx());
     let area = ui.max_rect();
     // Widgets added later lie above the area that moves the window.
@@ -52,7 +58,7 @@ pub fn title_bar(ui: &mut Ui, logo: Option<&TextureHandle>) -> Option<Do> {
         }
         ui.add(egui::Label::new(RichText::new("Plikret").family(bold()).size(15.0).color(p.strong)).selectable(false));
         ui.add_space(14.0);
-        chosen = menus(ui);
+        chosen = menus(ui, types);
 
         // The search stays in the middle unless the menus need the space.
         let controls = CONTROL * 3.0 + 84.0;
@@ -92,7 +98,7 @@ pub fn title_bar(ui: &mut Ui, logo: Option<&TextureHandle>) -> Option<Do> {
 }
 
 /// Commands of the menus; `None` is a separator.
-fn menus(ui: &mut Ui) -> Option<Do> {
+fn menus(ui: &mut Ui, types: TransferType) -> Option<Do> {
     let menus: [(String, &[Option<Do>]); 6] = [
         (
             t!("app.menu_file"),
@@ -117,6 +123,7 @@ fn menus(ui: &mut Ui) -> Option<Do> {
                 Some(Do::EditPath),
                 None,
                 Some(Do::NewDir),
+                Some(Do::Edit),
                 Some(Do::Rename),
                 Some(Do::Mode),
                 Some(Do::Delete),
@@ -134,6 +141,10 @@ fn menus(ui: &mut Ui) -> Option<Do> {
                 Some(Do::Sidebar),
                 Some(Do::Dock),
                 Some(Do::Theme),
+                None,
+                Some(Do::NextTab),
+                Some(Do::PreviousTab),
+                Some(Do::CloseTab),
             ],
         ),
         (
@@ -146,6 +157,10 @@ fn menus(ui: &mut Ui) -> Option<Do> {
                 Some(Do::Differences),
                 Some(Do::Sync),
                 None,
+                Some(Do::Type(TransferType::Auto)),
+                Some(Do::Type(TransferType::Ascii)),
+                Some(Do::Type(TransferType::Binary)),
+                None,
                 Some(Do::Pause),
                 Some(Do::Resume),
                 Some(Do::Clear),
@@ -153,7 +168,15 @@ fn menus(ui: &mut Ui) -> Option<Do> {
         ),
         (
             t!("app.menu_tools"),
-            &[Some(Do::Palette), Some(Do::Bookmark), Some(Do::Swap), Some(Do::Link), None, Some(Do::Lock)],
+            &[
+                Some(Do::Palette),
+                Some(Do::Bookmark),
+                Some(Do::Swap),
+                Some(Do::Link),
+                Some(Do::Shell),
+                None,
+                Some(Do::Lock),
+            ],
         ),
         (t!("app.menu_help"), &[Some(Do::Keys), Some(Do::Update), Some(Do::About)]),
     ];
@@ -173,7 +196,9 @@ fn menus(ui: &mut Ui) -> Option<Do> {
                 for item in items {
                     match item {
                         Some(command) => {
-                            if menu_item(ui, command.icon(), &command.label(), command.keys()) {
+                            let current = *command == Do::Type(types);
+                            let sign = if current { Icon::Check } else { command.icon() };
+                            if menu_item(ui, sign, &command.label(), command.keys()) {
                                 chosen = Some(*command);
                             }
                         }

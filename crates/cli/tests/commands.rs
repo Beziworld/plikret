@@ -146,6 +146,17 @@ fn transfers_respect_existing_files_and_protection() {
     cli.ok(&["put", "strona", "test:", "--replace"]);
     assert_eq!(std::fs::read(on_server(&server, "strona/index.html")).unwrap(), b"nowa");
 
+    std::fs::write(on_server(&server, "strona/index.html"), b"zmieniona na serwerze").unwrap();
+    cli.ok(&["put", "strona/index.html", "test:strona", "--existing", "rename"]);
+    assert_eq!(std::fs::read(on_server(&server, "strona/index.html")).unwrap(), b"zmieniona na serwerze");
+    assert_eq!(std::fs::read(on_server(&server, "strona/index (1).html")).unwrap(), b"nowa");
+    std::fs::remove_file(on_server(&server, "strona/index (1).html")).unwrap();
+    // The stored choice works without options, and an option goes before it.
+    cli.ok(&["config", "set", "--existing-upload", "size"]);
+    assert_eq!(cli.run(&["put", "strona/index.html", "test:strona", "--existing", "ask"]).code, 5);
+    cli.ok(&["put", "strona/index.html", "test:strona"]);
+    assert_eq!(std::fs::read(on_server(&server, "strona/index.html")).unwrap(), b"nowa");
+
     std::fs::create_dir(cli.dir.path().join("pobrane")).unwrap();
     cli.ok(&["get", "test:strona", "pobrane"]);
     assert_eq!(std::fs::read(cli.dir.path().join("pobrane/strona/css/a.css")).unwrap(), b"a{}");
@@ -157,9 +168,16 @@ fn transfers_respect_existing_files_and_protection() {
     cli.add("produkcja", &server, &["--env", "prod"]);
     cli.file("nowy.txt", b"x");
     assert_eq!(cli.run(&["put", "nowy.txt", "produkcja:", "--replace"]).code, 5);
+    assert_eq!(cli.run(&["put", "strona/index.html", "produkcja:strona", "--existing", "replace"]).code, 0);
+    std::fs::write(on_server(&server, "strona/index.html"), b"wersja produkcyjna").unwrap();
+    assert_eq!(cli.run(&["put", "strona/index.html", "produkcja:strona", "--existing", "replace"]).code, 5);
+    assert_eq!(std::fs::read(on_server(&server, "strona/index.html")).unwrap(), b"wersja produkcyjna");
     assert_eq!(cli.run(&["sites", "edit", "produkcja", "--env", "dev"]).code, 5);
     let waiting = cli.ok(&["--json", "consent"]).json();
-    let id = waiting[0]["plan"].as_str().unwrap().to_owned();
+    let id = waiting.as_array().unwrap().iter().find(|w| w.to_string().contains("produkcja")).unwrap()["plan"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(cli.run(&["consent", "approve", &id]).code, 5);
     assert_eq!(cli.run(&["apply", "--id", &id, "--replace"]).code, 5);
 
@@ -259,6 +277,7 @@ fn interrupted_transfer_continues() {
 fn profiles_travel_to_filezilla_and_back() {
     let (cli, other) = (Cli::new(), Cli::new());
     cli.ok(&["sites", "add", "sklep", "--host", "example.test", "--user", "jan", "--folder", "Klienci"]);
+    cli.ok(&["sites", "edit", "sklep", "--protocol", "ftp", "--ftp-mode", "active", "--bypass-proxy", "true"]);
     assert_eq!(cli.run(&["export", "filezilla", "z-haslami.xml", "--passwords"]).code, 5);
     cli.ok(&["export", "filezilla", "sites.xml"]);
     assert_eq!(cli.run(&["export", "filezilla", "sites.xml"]).code, 4);
@@ -270,6 +289,22 @@ fn profiles_travel_to_filezilla_and_back() {
     other.ok(&["import", file]);
     let sites = other.ok(&["--json", "sites"]).json();
     assert_eq!((sites.as_array().unwrap().len(), sites[0]["folder"].as_str()), (1, Some("Klienci")));
+    assert_eq!((sites[0]["ftp_mode"].as_str(), sites[0]["bypass_proxy"].as_bool()), (Some("active"), Some(true)));
+}
+
+#[test]
+fn connection_settings_are_checked_and_shown() {
+    let cli = Cli::new();
+    assert_eq!(cli.run(&["config", "proxy", "socks5"]).code, 2);
+    cli.ok(&["config", "proxy", "socks5", "--host", "brama.test"]);
+    cli.ok(&["config", "ftp-proxy", "custom", "--host", "ftp.test", "--command", "USER %u@%h", "--command", "PASS %p"]);
+    cli.ok(&["config", "set", "--ftp-active", "true", "--transfer-type", "auto"]);
+    let shown = cli.ok(&["--json", "config"]).json();
+    assert_eq!((shown["proxy"]["kind"].as_str(), shown["proxy"]["port"].as_u64()), (Some("socks5"), Some(1080)));
+    assert_eq!(shown["ftpProxy"]["commands"], "USER %u@%h\nPASS %p");
+    assert_eq!((shown["ftpActive"].as_bool(), shown["transferType"].as_str()), (Some(true), Some("auto")));
+    cli.ok(&["config", "proxy", "none"]);
+    assert_eq!(cli.ok(&["--json", "config"]).json()["proxy"]["kind"], "none");
 }
 
 /// Agent connected through the standard streams.

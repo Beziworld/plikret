@@ -76,6 +76,7 @@ fn check_new(path: &str) -> Result<()> {
 impl Backend for Local {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
+            text: false,
             resume_upload: true,
             modes: cfg!(unix),
             set_modified: true,

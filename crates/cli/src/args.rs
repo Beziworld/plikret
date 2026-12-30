@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use plikret_core::connection::{FtpMode, FtpProxyKind, ProxyKind};
 use plikret_core::i18n::Message;
+use plikret_core::manner::{Existing, TransferType};
 use plikret_core::model::{AgentAccess, Environment, Protocol};
 use plikret_core::plan::Mode;
 use plikret_core::t;
@@ -140,6 +142,8 @@ pub struct Transfer {
     pub replace: bool,
     #[arg(long, conflicts_with = "replace")]
     pub skip_existing: bool,
+    #[arg(long, value_enum, conflicts_with_all = ["replace", "skip_existing"])]
+    pub existing: Option<ExistingArg>,
     #[arg(long)]
     pub verify: bool,
     #[arg(long)]
@@ -242,6 +246,10 @@ pub struct SiteFields {
     pub bucket: Option<String>,
     #[arg(long)]
     pub path_style: Option<bool>,
+    #[arg(long, value_enum)]
+    pub ftp_mode: Option<FtpModeArg>,
+    #[arg(long)]
+    pub bypass_proxy: Option<bool>,
 }
 
 #[derive(Subcommand)]
@@ -327,10 +335,146 @@ pub enum Config {
         autostart: Option<bool>,
         #[arg(long, value_enum)]
         updates: Option<UpdatesArg>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        ftp_active: Option<bool>,
+        #[arg(long, value_enum)]
+        transfer_type: Option<TypeArg>,
+        #[arg(long, value_enum)]
+        existing_upload: Option<ExistingArg>,
+        #[arg(long, value_enum)]
+        existing_download: Option<ExistingArg>,
+    },
+    Proxy {
+        #[arg(value_enum)]
+        proxy_kind: ProxyArg,
+        #[command(flatten)]
+        server: ProxyServer,
+    },
+    FtpProxy {
+        #[arg(value_enum)]
+        proxy_kind: FtpProxyArg,
+        #[command(flatten)]
+        server: ProxyServer,
+        /// Repeated for every command of the custom kind.
+        #[arg(long = "command")]
+        proxy_command: Vec<String>,
     },
     Data {
         directory: PathBuf,
     },
+}
+
+#[derive(Args)]
+pub struct ProxyServer {
+    #[arg(long, default_value = "")]
+    pub host: String,
+    #[arg(long)]
+    pub port: Option<u16>,
+    #[arg(long, default_value = "")]
+    pub user: String,
+    #[arg(long)]
+    pub stdin: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ProxyArg {
+    None,
+    Http,
+    Socks4,
+    Socks5,
+}
+
+impl From<ProxyArg> for ProxyKind {
+    fn from(k: ProxyArg) -> Self {
+        match k {
+            ProxyArg::None => Self::None,
+            ProxyArg::Http => Self::Http,
+            ProxyArg::Socks4 => Self::Socks4,
+            ProxyArg::Socks5 => Self::Socks5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum FtpProxyArg {
+    None,
+    User,
+    Site,
+    Open,
+    Custom,
+}
+
+impl From<FtpProxyArg> for FtpProxyKind {
+    fn from(k: FtpProxyArg) -> Self {
+        match k {
+            FtpProxyArg::None => Self::None,
+            FtpProxyArg::User => Self::User,
+            FtpProxyArg::Site => Self::Site,
+            FtpProxyArg::Open => Self::Open,
+            FtpProxyArg::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum FtpModeArg {
+    Default,
+    Active,
+    Passive,
+}
+
+impl From<FtpModeArg> for FtpMode {
+    fn from(m: FtpModeArg) -> Self {
+        match m {
+            FtpModeArg::Default => Self::Default,
+            FtpModeArg::Active => Self::Active,
+            FtpModeArg::Passive => Self::Passive,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum TypeArg {
+    Auto,
+    Ascii,
+    Binary,
+}
+
+impl From<TypeArg> for TransferType {
+    fn from(t: TypeArg) -> Self {
+        match t {
+            TypeArg::Auto => Self::Auto,
+            TypeArg::Ascii => Self::Ascii,
+            TypeArg::Binary => Self::Binary,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ExistingArg {
+    Ask,
+    Replace,
+    Newer,
+    Size,
+    SizeOrNewer,
+    Resume,
+    Rename,
+    Skip,
+}
+
+impl From<ExistingArg> for Existing {
+    fn from(e: ExistingArg) -> Self {
+        match e {
+            ExistingArg::Ask => Self::Ask,
+            ExistingArg::Replace => Self::Replace,
+            ExistingArg::Newer => Self::Newer,
+            ExistingArg::Size => Self::DifferentSize,
+            ExistingArg::SizeOrNewer => Self::DifferentSizeOrNewer,
+            ExistingArg::Resume => Self::Resume,
+            ExistingArg::Rename => Self::Rename,
+            ExistingArg::Skip => Self::Skip,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]

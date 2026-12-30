@@ -49,14 +49,19 @@ impl Http {
         let known = context.trust.known(&id)?;
         let tls = tls::client(id, known.as_ref(), false)?;
         let client = reqwest::Client::builder()
+            // Only the proxy chosen in the program is used.
+            .no_proxy()
             .use_preconfigured_tls(tls.config.as_ref().clone())
             // A redirect could send credentials to another server.
             .redirect(redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(60))
             .http1_only()
-            .no_proxy()
-            .user_agent("Plikret")
+            .user_agent("Plikret");
+        let client = context
+            .network
+            .of(profile)
+            .apply(client)?
             .build()
             .map_err(|e| Error::Connection(format!("HTTP: {e}").into()))?;
         let scheme = if secure { "https" } else { "http" };

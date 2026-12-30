@@ -14,16 +14,18 @@ use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
 use plikret_core::model::{Auth, Entry, EntryKind, Profile};
 use plikret_core::store::TrustedHost;
 use plikret_core::{Error, Result, msg, path as paths};
+use russh::client::Msg;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, MethodKind};
+use russh::{Channel, ChannelMsg, MethodKind};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::{Limits, PendingWrite};
 use russh_sftp::client::{Config as SftpConfig, RawSftpSession};
 use russh_sftp::protocol::{Data, FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use zeroize::Zeroizing;
 
-use crate::backend::{Backend, Capabilities, Context, Credentials, Question, Sink, Source, tcp, timed};
+use crate::backend::{Backend, Capabilities, Context, Credentials, Question, Sink, Source, timed};
+use crate::shell;
 use crate::trust::{Refusal, host_id};
 
 /// Data requested or sent ahead of confirmations. It bounds both the memory
@@ -101,7 +103,7 @@ async fn open_ssh(profile: &Profile, secrets: &Credentials, context: &Context, v
     let connected = timed(async {
         match via {
             None => {
-                let stream = tcp(&profile.host, profile.port).await?;
+                let stream = context.network.of(profile).dial(&profile.host, profile.port).await?;
                 client::connect_stream(config, stream, handler).await.map_err(ssh_error)
             }
             Some(jump) => {
@@ -364,6 +366,7 @@ fn entry(name: String, a: &FileAttributes) -> Entry {
 impl Backend for Sftp {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
+            text: false,
             resume_upload: true,
             modes: true,
             set_modified: true,
@@ -490,6 +493,17 @@ impl Backend for Sftp {
         let out = self.run(command).await.unwrap_or_default();
         let digest = out.trim_start_matches('\\').get(..64).unwrap_or_default();
         Ok(digest.bytes().all(|b| b.is_ascii_hexdigit()).then(|| digest.to_lowercase()).filter(|d| d.len() == 64))
+    }
+
+    async fn shell(&self, size: shell::Size) -> Result<(Channel<Msg>, Vec<Bytes>)> {
+        timed(async {
+            let channel = self.ssh.channel_open_session().await.map_err(|e| match e {
+                russh::Error::ChannelOpenFailure(_) => Error::Unsupported(msg!("ssh.no_shell")),
+                e => ssh_error(e),
+            })?;
+            shell::request(channel, size).await
+        })
+        .await
     }
 
     fn is_alive(&self) -> bool {

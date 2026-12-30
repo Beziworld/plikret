@@ -4,7 +4,7 @@
 //! only then published under the final name. The target is examined again
 //! right before publishing, so changes made by others are not overwritten.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -39,7 +39,7 @@ pub fn prepare(t: &mut Transfer) {
     t.attempts += 1;
     t.error = None;
     t.code = None;
-    if t.part.is_none() {
+    if t.part.is_none() && !t.append {
         t.part = Some(part_path(paths::parent(&t.target.path), t.id));
     }
 }
@@ -162,6 +162,10 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
     let existing = target_state(&target, &t.target.path).await?;
     let found = existing.as_ref().map(Entry::signature);
     match (&t.target_state, &found) {
+        // An interrupted continuation left a longer beginning, which is
+        // compared with the source before anything is added.
+        (Some(Some(expected)), Some(now))
+            if t.append && t.attempts > 1 && (expected.size..=from.size).contains(&now.size) => {}
         (Some(expected), _) if !same(expected.as_ref(), found.as_ref()) => {
             return Err(Error::Conflict(msg!("transfer.target_changed", path = t.target.path)));
         }
@@ -183,7 +187,12 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
     let caps = target.capabilities();
     let same_storage = t.source.profile == t.target.profile;
     let direct = caps.atomic_upload;
+    if t.append && !caps.resume_upload {
+        return Err(Error::Unsupported(msg!("feature.resume")));
+    }
+    let text = t.text && !t.append && !same_storage && (caps.text || source.capabilities().text);
     let destination = match &t.part {
+        _ if t.append => t.target.path.clone(),
         Some(part) if !direct => part.clone(),
         Some(_) | None if direct => {
             t.part = None;
@@ -192,20 +201,26 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
         _ => return Err(Error::invalid(msg!("transfer.unprepared"))),
     };
 
-    let hash = if same_storage && caps.server_copy && target.copy(&t.source.path, &destination).await? {
+    // Copying inside the storage would replace the file that is to be continued.
+    let hash = if same_storage && !t.append && caps.server_copy && target.copy(&t.source.path, &destination).await? {
         progress.done.store(from.size, Ordering::Relaxed);
-        Copied { hash: None, confirmed: false }
+        Copied { hash: None, confirmed: false, length: from.size, lines: 0 }
     } else {
-        let offset =
-            if caps.resume_upload && !direct { resume_offset(&source, &target, t, &destination).await? } else { 0 };
+        let offset = if t.append {
+            continued(&source, &target, t, found.as_ref().map_or(0, |f| f.size)).await?
+        } else if caps.resume_upload && !direct && !text {
+            resume_offset(&source, &target, t, &destination).await?
+        } else {
+            0
+        };
         t.offset = offset;
         progress.done.store(offset, Ordering::Relaxed);
         let guard = direct.then_some(&found);
-        match copy(hub, &source, &target, t, &destination, offset, guard, progress).await {
+        match copy(hub, &source, &target, t, &destination, offset, text, guard, progress).await {
             // The directory disappeared since it was last seen.
             Err(Error::NotFound(_)) if assumed && !direct => {
                 ensure_dir(&target, &folder.1).await?;
-                copy(hub, &source, &target, t, &destination, offset, guard, progress).await?
+                copy(hub, &source, &target, t, &destination, offset, text, guard, progress).await?
             }
             other => other?,
         }
@@ -217,12 +232,23 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
         return Err(Error::Conflict(msg!("transfer.source_changed_during", path = t.source.path)));
     }
     let written = file(&target, &destination).await?;
-    if written.size != from.size {
+    // The size of a converted file depends on the server, but it changes at
+    // most by one byte in every line.
+    let fits = match (text, caps.text) {
+        (true, true) => written.size.abs_diff(hash.length) <= hash.lines,
+        (true, false) => written.size == hash.length,
+        (false, _) => written.size == from.size,
+    };
+    if !fits {
         abandon(&target, t).await;
         return Err(Error::Integrity(msg!("transfer.size", path = t.target.path)));
     }
-    t.verification = if hash.confirmed { Verification::Checksum } else { Verification::Size };
-    if t.verify_content && !hash.confirmed {
+    t.verification = match hash.confirmed {
+        true => Verification::Checksum,
+        false if text => Verification::None,
+        false => Verification::Size,
+    };
+    if t.verify_content && !hash.confirmed && !text {
         let expected = match hash.hash {
             Some(hash) => hash,
             None => digest(&source, &t.source.path).await?,
@@ -234,6 +260,12 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
         t.verification = Verification::Checksum;
     }
     if direct {
+        return Ok(TransferState::Done);
+    }
+    if t.append {
+        if let Some(modified) = from.modified.filter(|_| caps.set_modified) {
+            optional(target.set_modified(&destination, modified).await)?;
+        }
         return Ok(TransferState::Done);
     }
 
@@ -298,6 +330,17 @@ async fn resume_offset(source: &Lease<'_>, target: &Lease<'_>, t: &Transfer, par
     Ok(if a? == b? { entry.size } else { 0 })
 }
 
+/// Checks that the existing target is the beginning of the source and returns
+/// its length.
+async fn continued(source: &Lease<'_>, target: &Lease<'_>, t: &Transfer, size: u64) -> Result<u64> {
+    let start = size.saturating_sub(OVERLAP);
+    let length = size - start;
+    let path = &t.target.path;
+    let (a, b) =
+        tokio::try_join!(excerpt(source, &t.source.path, start, length), excerpt(target, path, start, length))?;
+    if a == b { Ok(size) } else { Err(Error::Conflict(msg!("transfer.different_start", path))) }
+}
+
 async fn excerpt(backend: &Lease<'_>, path: &str, offset: u64, length: u64) -> Result<Vec<u8>> {
     let mut reader = backend.read(path, offset).await?;
     let mut out = Vec::new();
@@ -326,6 +369,10 @@ struct Copied {
     hash: Option<String>,
     /// The server compared the content with a digest from this computer.
     confirmed: bool,
+    /// Bytes passed to the target, including those of earlier attempts.
+    length: u64,
+    /// Line feeds among them.
+    lines: u64,
 }
 
 /// Copies content from `offset`. `guard` is the expected state of a file that
@@ -338,19 +385,30 @@ async fn copy(
     t: &Transfer,
     path: &str,
     offset: u64,
+    text: bool,
     guard: Option<&Option<Signature>>,
     progress: &Progress,
 ) -> Result<Copied> {
     let limiter = target.profile.as_ref().map(|p| hub.limiter(p));
-    let hashing = t.verify_content && offset == 0;
+    let hashing = t.verify_content && offset == 0 && !text;
+    // The length is known in advance only when the source sends exact bytes.
+    let exact = !(text && source.capabilities().text);
+    let complete = AtomicBool::new(false);
+    let complete = &complete;
     let (sender, mut receiver) = mpsc::channel::<Bytes>(QUEUED_CHUNKS);
     let read = async move {
         let mut hash = hashing.then(Sha256::new);
         let mut left = t.size - offset;
         if left > 0 {
-            let mut reader = source.read(&t.source.path, offset).await?;
+            let mut reader = if text {
+                source.read_text(&t.source.path).await?
+            } else {
+                source.read(&t.source.path, offset).await?
+            };
             while let Some(chunk) = reader.next().await? {
-                left = left.checked_sub(chunk.len() as u64).ok_or_else(|| changed(t))?;
+                if exact {
+                    left = left.checked_sub(chunk.len() as u64).ok_or_else(|| changed(t))?;
+                }
                 if let Some(hash) = &mut hash {
                     hash.update(&chunk);
                 }
@@ -360,22 +418,30 @@ async fn copy(
                 }
             }
         }
-        if left > 0 { Err(changed(t)) } else { Ok(hash.map(|h| hex::encode(h.finalize()))) }
+        if left > 0 && exact {
+            return Err(changed(t));
+        }
+        complete.store(true, Ordering::Release);
+        Ok(hash.map(|h| hex::encode(h.finalize())))
     };
     let write = async {
-        let mut writer = target.write(path, offset, t.size).await?;
-        let mut sent = offset;
+        let mut writer =
+            if text { target.write_text(path, t.size).await? } else { target.write(path, offset, t.size).await? };
+        let (mut sent, mut lines) = (offset, 0);
         while let Some(chunk) = receiver.recv().await {
             let length = chunk.len();
+            if text {
+                lines += chunk.iter().filter(|b| **b == b'\n').count() as u64;
+            }
             hub.limit.take(length).await;
             if let Some(limiter) = &limiter {
                 limiter.take(length).await;
             }
             writer.write(chunk).await?;
             sent += length as u64;
-            progress.done.store(sent, Ordering::Relaxed);
+            progress.done.store(sent.min(t.size), Ordering::Relaxed);
         }
-        if sent != t.size {
+        if !complete.load(Ordering::Acquire) || (!text && sent != t.size) {
             // The reader failed; the incomplete file must not be confirmed.
             return Err(changed(t));
         }
@@ -385,10 +451,10 @@ async fn copy(
                 return Err(Error::Conflict(msg!("transfer.target_changed_during", path)));
             }
         }
-        writer.finish().await
+        Ok((writer.finish().await?, sent, lines))
     };
-    let (hash, confirmed) = tokio::try_join!(read, write)?;
-    Ok(Copied { hash, confirmed })
+    let (hash, (confirmed, length, lines)) = tokio::try_join!(read, write)?;
+    Ok(Copied { hash, confirmed, length, lines })
 }
 
 fn changed(t: &Transfer) -> Error {
@@ -404,7 +470,15 @@ async fn settle(hub: &Hub, t: &Transfer) -> Result<TransferState> {
     };
     let current = target.stat(&t.target.path).await?;
     match current {
-        Some(e) if part.is_none() && e.kind == EntryKind::File && e.size == t.size => Ok(TransferState::Done),
+        Some(e) if part.is_none() && e.kind == EntryKind::File => {
+            // The size of a converted file is unknown, but it is a new file.
+            let replaced = t.target_state.as_ref().is_some_and(|old| !same(old.as_ref(), Some(&e.signature())));
+            if e.size == t.size || (t.text && replaced) {
+                Ok(TransferState::Done)
+            } else {
+                Err(Error::Integrity(msg!("transfer.unknown")))
+            }
+        }
         _ => Err(Error::Integrity(msg!("transfer.unknown"))),
     }
 }

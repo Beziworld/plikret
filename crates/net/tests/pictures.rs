@@ -23,8 +23,11 @@ use uuid::Uuid;
 async fn pictures() {
     let (program, out) = (std::env::var_os("PLIKRET_APP").unwrap(), std::env::var_os("PLIKRET_PICTURES").unwrap());
     let (ssh, ftp, dir) = (SshServer::start(), FtpServer::start().await, temp());
-    let site = dir.path().join("shop");
-    for root in [&site, &ssh.dir.path().join("root"), &ftp.dir.path().join("root")] {
+    // Directories with names that say nothing about this computer.
+    let site = dir.path().join("Projects/clients/acme/web/shop");
+    let server = format!("{}/srv/www/acme/shop/public_html", ssh.root());
+    let remote = ssh.dir.path().join("root/srv/www/acme/shop/public_html");
+    for root in [&site, &remote, &ftp.dir.path().join("root")] {
         for name in ["app/Http", "config", "public/css", "storage"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
@@ -38,7 +41,7 @@ async fn pictures() {
     // Large directories for the measurement of memory.
     let count: usize = std::env::var("PLIKRET_ENTRIES").map_or(0, |n| n.parse().unwrap());
     std::thread::scope(|scope| {
-        for root in [site.clone(), ssh.dir.path().join("root")] {
+        for root in [site.clone(), remote.clone()] {
             for part in 0..8 {
                 let root = root.clone();
                 scope.spawn(move || {
@@ -55,16 +58,15 @@ async fn pictures() {
     let store = Store::open(&data.database()).unwrap();
     let mut first = ssh.profile();
     (first.name, first.folder, first.environment) = ("Shop".into(), "Acme".into(), Environment::Test);
+    first.remote_root = server.clone();
     let mut second = ftp.profile();
     (second.name, second.folder, second.environment) = ("Shop live".into(), "Acme".into(), Environment::Prod);
     let third = Profile::new("Files", Protocol::WebDav, "files.example.com");
     Vault::open(&data.vault()).unwrap().put(&second.secret_id(), "tajne").unwrap();
     let rules = Template::by_id("laravel").unwrap().rules();
     let target = |p: &Profile, root: String| Target { profile: p.id, root, rules: rules.clone() };
-    let targets = BTreeMap::from([
-        ("test".to_owned(), target(&first, ssh.root())),
-        ("live".to_owned(), target(&second, "/".into())),
-    ]);
+    let targets =
+        BTreeMap::from([("test".to_owned(), target(&first, server)), ("live".to_owned(), target(&second, "/".into()))]);
     for p in [first, second, third] {
         store.save_profile(&p).unwrap();
     }

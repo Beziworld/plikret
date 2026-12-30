@@ -3,6 +3,8 @@ name = "plikret-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "plikret-app"
@@ -11,7 +13,10 @@ path = "src/main.rs"
 [dependencies]
 plikret-core.workspace = true
 plikret-net.workspace = true
-eframe.workspace = true
+egui.workspace = true
+egui-winit.workspace = true
+vt100.workspace = true
+memmap2.workspace = true
 tokio.workspace = true
 rfd.workspace = true
 tokio-util.workspace = true
@@ -19,14 +24,19 @@ async-trait.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
-image = { workspace = true, optional = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target."cfg(windows)".dependencies]
 tray-icon.workspace = true
+windows-registry = "0.6"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[target."cfg(not(windows))".dependencies]
+softbuffer.workspace = true
 
 [features]
 # Saves pictures of all views and closes the window.
-screenshots = ["dep:image"]
+screenshots = []
 # Lets tests replace the update server and its key.
 local-updates = ["plikret-net/local-updates"]
 

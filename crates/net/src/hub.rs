@@ -18,6 +18,7 @@ use crate::backend::{Backend, Capabilities, Context, Credentials, Operator, Ques
 use crate::ftp::Ftp;
 use crate::limit::Limiter;
 use crate::local::Local;
+use crate::proxy::Network;
 use crate::s3::S3;
 use crate::sftp::Sftp;
 use crate::webdav::WebDav;
@@ -111,6 +112,11 @@ impl Hub {
         }
     }
 
+    /// Closes unused connections of one profile.
+    pub fn close(&self, profile: Uuid) {
+        lock(&self.connections).retain(|c| c.load > 0 || c.profile.id != profile);
+    }
+
     /// Closes unused connections and forgets typed secrets.
     pub fn disconnect(&self) {
         lock(&self.connections).retain(|c| c.load > 0);
@@ -190,6 +196,28 @@ impl Hub {
         let (x, y) = (weight(&source), weight(&target));
         let (a, b) = tokio::join!(self.lease(source, Access::Read, a, x), self.lease(target, Access::Write, b, y));
         Ok((a?, b?))
+    }
+
+    /// Prevents the server from closing unused connections for browsing.
+    pub async fn keep_alive(&self, profiles: &[Profile]) {
+        let idle: Vec<Profile> = lock(&self.connections)
+            .iter()
+            .filter(|c| c.browsing && c.load == 0 && profiles.contains(&c.profile))
+            .map(|c| c.profile.clone())
+            .collect();
+        let work = idle.into_iter().map(|profile| async move {
+            // Others wait for this connection instead of opening another one.
+            let gate = lock(&self.gates).entry(profile.id).or_default().clone();
+            let Ok(_open) = gate.try_lock() else { return };
+            if let Some((id, backend)) = self.reuse(&profile, true, FULL_LOAD) {
+                let taken = Some((id, FULL_LOAD));
+                // Returning the lease also notes the time of the last use.
+                let lease =
+                    Lease { hub: self, backend, taken, profile: Some(profile), access: Access::Read, _permit: None };
+                let _ = lease.backend.keep_alive().await;
+            }
+        });
+        futures::future::join_all(work).await;
     }
 
     /// Takes a place on an open connection.
@@ -295,7 +323,8 @@ impl Hub {
 
     async fn connect(&self, profile: &Profile) -> Result<Box<dyn Backend>> {
         profile.validate()?;
-        let context = Context { trust: self.store.clone(), operator: self.operator.clone() };
+        let network = Network::load(&self.store, &lock(&self.vault))?;
+        let context = Context { trust: self.store.clone(), operator: self.operator.clone(), network };
         let jump = profile.jump.map(|id| self.store.profile(id)).transpose()?;
         let jump_secret = match &jump {
             Some(j) => self.secret(j).await?.0,
@@ -353,6 +382,11 @@ pub struct Lease<'a> {
 }
 
 impl Lease<'_> {
+    /// Connection that outlives the lease. It must have been leased for writing.
+    pub(crate) fn share(&self) -> Arc<dyn Backend> {
+        self.backend.clone()
+    }
+
     fn change(&self) -> Result<&dyn Backend> {
         if self.access == Access::Read {
             return Err(Error::Protected(msg!("hub.read_only")));
@@ -395,6 +429,12 @@ impl Backend for Lease<'_> {
     }
     async fn write(&self, path: &str, offset: u64, size: u64) -> Result<Box<dyn Sink>> {
         self.change()?.write(path, offset, size).await
+    }
+    async fn read_text(&self, path: &str) -> Result<Box<dyn Source>> {
+        self.backend.read_text(path).await
+    }
+    async fn write_text(&self, path: &str, size: u64) -> Result<Box<dyn Sink>> {
+        self.change()?.write_text(path, size).await
     }
     async fn mkdir(&self, path: &str) -> Result<()> {
         self.change()?.mkdir(path).await

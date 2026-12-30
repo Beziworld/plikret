@@ -8,12 +8,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Export, Import, ImportItem};
+use crate::connection::FtpMode;
 use crate::model::{Auth, Profile, Protocol};
 use crate::xml::{Node, escape};
 use crate::{Error, Result};
 
 /// Elements that are either mapped or carry no connection information.
 const KNOWN: &[&str] = &[
+    "PasvMode",
+    "BypassProxy",
     "Host",
     "Port",
     "Protocol",
@@ -99,6 +102,12 @@ fn server(node: &Node, folder: &str, passwords: bool) -> Result<ImportItem> {
     node.value("User").unwrap_or_default().clone_into(&mut p.user);
     node.value("Comments").unwrap_or_default().clone_into(&mut p.notes);
     node.value("LocalDir").unwrap_or_default().clone_into(&mut p.local_root);
+    p.ftp_mode = match node.value("PasvMode") {
+        Some("MODE_ACTIVE") => FtpMode::Active,
+        Some("MODE_PASSIVE") => FtpMode::Passive,
+        _ => FtpMode::Default,
+    };
+    p.bypass_proxy = number("BypassProxy") == Some(1);
     p.max_connections = number("MaximumMultipleConnections").and_then(|v| u8::try_from(v).ok()).filter(|v| *v > 0);
     if let Some(dir) = node.value("RemoteDir") {
         match parse_path(dir) {
@@ -139,12 +148,7 @@ fn server(node: &Node, folder: &str, passwords: bool) -> Result<ImportItem> {
     };
     for child in &node.children {
         if !KNOWN.contains(&child.name.as_str()) && !(child.text.trim().is_empty() && child.children.is_empty()) {
-            // Defaults written by every version are not worth reporting.
-            let default =
-                matches!((child.name.as_str(), child.text.trim()), ("PasvMode", "MODE_DEFAULT") | ("BypassProxy", "0"));
-            if !default {
-                notes.push(msg!("import.skipped_field", name = child.name));
-            }
+            notes.push(msg!("import.skipped_field", name = child.name));
         }
     }
 
@@ -286,7 +290,12 @@ fn write_server(out: &mut String, p: &Profile, password: Option<&Zeroizing<Strin
         tag("Keyfile", path);
     }
     tag("Logontype", &logon.to_string());
-    tag("PasvMode", "MODE_DEFAULT");
+    let mode = match p.ftp_mode {
+        FtpMode::Default => "MODE_DEFAULT",
+        FtpMode::Active => "MODE_ACTIVE",
+        FtpMode::Passive => "MODE_PASSIVE",
+    };
+    tag("PasvMode", mode);
     tag("MaximumMultipleConnections", &p.max_connections.unwrap_or(0).to_string());
     match &p.encoding {
         Some(encoding) => {
@@ -295,7 +304,7 @@ fn write_server(out: &mut String, p: &Profile, password: Option<&Zeroizing<Strin
         }
         None => tag("EncodingType", "Auto"),
     }
-    tag("BypassProxy", "0");
+    tag("BypassProxy", if p.bypass_proxy { "1" } else { "0" });
     tag("Name", &p.name);
     tag("Comments", &p.notes);
     tag("LocalDir", &p.local_root);
@@ -338,10 +347,8 @@ mod tests {
         assert_eq!((a.profile.folder.as_str(), a.profile.protocol), ("Klient A/WWW", Protocol::Ftps));
         assert_eq!(a.profile.remote_root, "/var/www a b");
         assert_eq!(a.password.as_ref().unwrap().as_str(), "hasło");
-        assert!(
-            a.notes.iter().any(|n| n.to_string().contains("PasvMode"))
-                && a.notes.iter().any(|n| n.to_string().contains("Bookmark"))
-        );
+        assert_eq!((a.profile.ftp_mode, a.profile.bypass_proxy), (FtpMode::Passive, false));
+        assert!(a.notes.iter().any(|n| n.to_string().contains("Bookmark")));
         let b = &out.items[1];
         assert!(b.password.is_none() && !b.has_password && b.notes.iter().any(|n| n.to_string().contains("główne")));
         assert_eq!(out.skipped[0].0, "Dysk");

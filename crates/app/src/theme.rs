@@ -1,8 +1,9 @@
 //! Colours, fonts and spacing of the window.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eframe::egui::{
+use egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle, Theme,
     Visuals,
 };
@@ -132,11 +133,22 @@ pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
+/// Maps a font of the system for as long as the program runs.
+///
+/// Pages of a mapped file are shared with other programs and are read only
+/// when needed, while a copy would belong to this program alone.
+fn map(path: &Path) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: fonts of the system are replaced as whole files, never changed in place.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(Box::leak(Box::new(map)))
+}
+
 /// Installs the bundled Inter; fonts of the system only fill missing signs.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-    let load = |file: &str| std::fs::read(format!(r"{windir}\Fonts\{file}")).ok();
+    let load = |file: &str| map(&PathBuf::from(format!(r"{windir}\Fonts\{file}")));
     let bundled: [(&str, &'static [u8]); 3] = [
         ("regular", include_bytes!("../assets/inter-regular.ttf")),
         ("semibold", include_bytes!("../assets/inter-semibold.ttf")),
@@ -145,7 +157,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     // Names of files may use alphabets that Inter does not contain here.
     if let Some(bytes) = load("segoeui.ttf") {
-        fonts.font_data.insert("system".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert("system".into(), Arc::new(FontData::from_static(bytes)));
         fallback.insert(0, "system".into());
     }
     for ((name, bytes), family) in bundled.into_iter().zip([FontFamily::Proportional, semibold(), bold()]) {
@@ -154,7 +166,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.families.insert(family, list);
     }
     if let Some(bytes) = ["CascadiaMono.ttf", "consola.ttf"].iter().find_map(|f| load(f)) {
-        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_static(bytes)));
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
     }
     ctx.set_fonts(fonts);

@@ -4,7 +4,7 @@ Issues are welcome in Polish and English. Code, comments and commit messages are
 
 ## Building
 
-You need Windows 10 or 11 and [Rust](https://rustup.rs) 1.97.1 or newer with the MSVC tools. The installer also needs [Inno Setup 6](https://jrsoftware.org/isdl.php).
+You need Windows 10 or 11 and [Rust](https://rustup.rs) 1.101.0 or newer with the MSVC tools. The installer also needs [Inno Setup 6](https://jrsoftware.org/isdl.php).
 
 ```
 cargo run -p plikret-app
@@ -30,7 +30,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-GitHub checks the code with Rust 1.97.1. A newer clippy may report additional problems.
+GitHub checks the code with Rust 1.101.0. A newer clippy may report additional problems.
 
 The tests start their own servers on `127.0.0.1` and never connect to saved profiles.
 

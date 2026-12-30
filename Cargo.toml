@@ -15,7 +15,6 @@ plikret-net = { path = "crates/net" }
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
@@ -61,9 +60,7 @@ vt100 = "0.18"
 memmap2 = "0.9"
 softbuffer = "0.4"
 rfd = "0.17"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 tray-icon = { version = "0.29", default-features = false }
-notify = "8"
 tempfile = "3"
 
 [profile.release]

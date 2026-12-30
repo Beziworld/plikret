@@ -55,7 +55,9 @@ async fn pictures() {
             }
         }
     });
-    std::fs::write(site.join("composer.json"), content(2_600)).unwrap();
+    let text = "{\n    \"name\": \"acme/shop\",\n    \"type\": \"project\"\n}\n";
+    std::fs::write(site.join("composer.json"), text).unwrap();
+    std::fs::write(remote.join("composer.json"), text.replace("shop", "store")).unwrap();
 
     let docs = ["LOCAL", "REMOTE", "PATH"].map(|n| std::env::var(format!("PLIKRET_DOCS_{n}")).ok());
     let (site, server) = match docs {
@@ -76,7 +78,8 @@ async fn pictures() {
     let third = Profile::new("Files", Protocol::WebDav, "files.example.com");
     Vault::open(&data.vault()).unwrap().put(&second.secret_id(), "tajne").unwrap();
     let rules = Template::by_id("laravel").unwrap().rules();
-    let target = |p: &Profile, root: String| Target { profile: p.id, root, rules: rules.clone() };
+    let target =
+        |p: &Profile, root: String| Target { profile: p.id, root, rules: rules.clone(), steps: Default::default() };
     let targets =
         BTreeMap::from([("test".to_owned(), target(&first, server)), ("live".to_owned(), target(&second, "/".into()))]);
     for p in [first, second, third] {
@@ -92,15 +95,17 @@ async fn pictures() {
     store.save_project(&project).unwrap();
     drop(store);
 
+    let report = data.root().join("controls.txt");
     let mut child = Command::new(program)
         .arg("--screenshots")
         .arg(PathBuf::from(out))
         .env("PLIKRET_DATA", data.root())
         .env("PLIKRET_DEMO", &site)
+        .stdout(std::fs::File::create(&report).unwrap())
         .spawn()
         .unwrap();
     let mut memory = 0;
-    let limit = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -114,6 +119,8 @@ async fn pictures() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     };
     assert!(status.success());
+    let report = std::fs::read_to_string(report).unwrap();
+    assert!(!report.contains("nameless"), "controls without a name for screen readers:\n{report}");
     println!("entries: {count}, highest working set: {} MiB", memory / 1024 / 1024);
 }
 

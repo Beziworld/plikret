@@ -8,17 +8,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::stream::{StreamExt, TryStreamExt};
+use plikret_core::git::Changes;
 use plikret_core::i18n::Message;
 use plikret_core::manner::Manner;
 use plikret_core::model::{
     Deployment, EntryKind, Environment, Event, Item, Location, Operation, Profile, Project, Protocol, Signature,
-    Transfer, TransferState, Verification,
+    Target, Transfer, TransferState, Verification,
 };
 use plikret_core::plan::{self, Action, ActionKind, Inventory, Mode, Options, Plan, Revision};
-use plikret_core::rules::{Matcher, RuleSet};
-use plikret_core::store::Backup;
+use plikret_core::rules::{Matcher, Rule, RuleSet};
+use plikret_core::steps::{CURRENT, Stage, Steps, Switch};
+use plikret_core::store::{Backup, Store};
 use plikret_core::{Error, Result, msg, path as paths, protect, t};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -27,7 +29,8 @@ use uuid::Uuid;
 
 use crate::hub::{Access, Hub};
 use crate::queue::Queue;
-use crate::{Backend, local, scan};
+use crate::steps::Runner;
+use crate::{Backend, local, scan, steps};
 
 /// Requests sent at the same time while checking many files.
 const PARALLEL: usize = 16;
@@ -47,6 +50,9 @@ pub struct Pair {
     pub rules: RuleSet,
     /// Restricts the comparison to entries directly below the source root.
     pub only: Option<Vec<String>>,
+    /// Restricts the comparison to files changed between two commits.
+    pub range: Option<Changes>,
+    pub steps: Steps,
 }
 
 impl Pair {
@@ -55,13 +61,20 @@ impl Pair {
             .targets
             .get(target)
             .ok_or_else(|| Error::NotFound(msg!("deploy.no_target", target, project = project.name)))?;
+        let (rules, steps) = terms(t);
+        steps.validate()?;
+        if steps.needs_shell() && profile.protocol != Protocol::Sftp {
+            return Err(Error::Unsupported(msg!("feature.commands")));
+        }
         Ok(Self {
             label: format!("{} / {target} ({})", project.name, describe(profile)),
             project: Some((project.id, target.into())),
             source: Location { profile: None, path: local::from_native(Path::new(&project.local_root)) },
             target: Location { profile: Some(t.profile), path: paths::normalize(&t.root)? },
-            rules: t.rules.clone(),
+            rules,
             only: None,
+            range: None,
+            steps,
         })
     }
 
@@ -89,8 +102,11 @@ pub struct Prepared {
 }
 
 /// Fingerprint of everything a consent depends on besides the files.
-fn policy(hub: &Hub, source: &Location, target: &Location, rules: &RuleSet) -> Result<String> {
+fn policy(hub: &Hub, source: &Location, target: &Location, rules: &RuleSet, steps: &Steps) -> Result<String> {
     let mut parts = Vec::new();
+    if !steps.is_empty() {
+        parts.push(serde_json::to_string(steps)?);
+    }
     for side in [source, target] {
         parts.push(side.path.clone());
         let mut next = side.profile;
@@ -113,15 +129,19 @@ fn policy(hub: &Hub, source: &Location, target: &Location, rules: &RuleSet) -> R
     plan::policy_fingerprint(&parts.iter().map(String::as_str).collect::<Vec<_>>(), rules)
 }
 
-/// Rules that currently apply to a plan.
-fn current_rules(hub: &Hub, plan: &Plan) -> Result<RuleSet> {
-    let (Some(project), Some(target)) = (plan.project_id, &plan.target_id) else { return Ok(RuleSet::default()) };
+/// Rules and steps of a target. Paths common to all releases are never sent.
+fn terms(target: &Target) -> (RuleSet, Steps) {
+    let mut rules = target.rules.clone();
+    let shared = target.steps.releases.iter().flat_map(|r| &r.shared);
+    rules.protect.extend(shared.map(|path| Rule::new(path, msg!("rule.shared"))));
+    (rules, target.steps.clone())
+}
+
+/// Rules and steps that currently apply to a plan.
+fn current_terms(hub: &Hub, plan: &Plan) -> Result<(RuleSet, Steps)> {
+    let (Some(project), Some(target)) = (plan.project_id, &plan.target_id) else { return Ok(Default::default()) };
     let project = hub.store.find_project(&project.to_string())?;
-    project
-        .targets
-        .get(target)
-        .map(|t| t.rules.clone())
-        .ok_or_else(|| Error::Conflict(msg!("deploy.target_gone", target)))
+    project.targets.get(target).map(terms).ok_or_else(|| Error::Conflict(msg!("deploy.target_gone", target)))
 }
 
 /// Compares both directories. Nothing is changed on either side.
@@ -135,13 +155,36 @@ pub async fn prepare(
     let matcher = pair.rules.compile()?;
     let (source, target) =
         tokio::try_join!(hub.open(pair.source.profile, Access::Read), hub.open(pair.target.profile, Access::Read))?;
-    let missing = target.stat(&pair.target.path).await?.is_none();
-    let list = async |backend: &dyn Backend, root: &str| match &pair.only {
-        Some(names) => partial(backend, root, names, &matcher, cancel, progress).await,
-        None => scan::inventory(backend, root, Some(&matcher), cancel, progress).await,
+    let release = match (&pair.steps.releases, pair.target.profile) {
+        (Some(_), Some(profile)) => Some(Switch {
+            root: pair.target.path.clone(),
+            id: Utc::now().format("%Y%m%d%H%M%S").to_string(),
+            from: steps::current(hub, profile, &pair.target.path, cancel).await?,
+            back: false,
+        }),
+        _ => None,
+    };
+    // A new release begins as a copy of the current one, so only differences
+    // between the current one and the source have to be sent.
+    let compared = match &release {
+        Some(s) => format!("{}/{CURRENT}", s.root.trim_end_matches('/')),
+        None => pair.target.path.clone(),
+    };
+    let missing = match &release {
+        Some(s) => s.from.is_none(),
+        None => target.stat(&compared).await?.is_none(),
+    };
+    if pair.range.is_some() && options.mode == Mode::TwoWay {
+        return Err(Error::invalid(msg!("git.two_way")));
+    }
+    let options = Options { chosen: pair.range.is_some(), ..options };
+    let list = async |backend: &dyn Backend, root: &str| match (&pair.only, &pair.range) {
+        (Some(names), _) => partial(backend, root, names, &matcher, cancel, progress).await,
+        (None, Some(range)) => listed(backend, root, range, cancel).await,
+        (None, None) => scan::inventory(backend, root, Some(&matcher), cancel, progress).await,
     };
     let a = list(&source, &pair.source.path);
-    let b = async { if missing { Ok(Inventory::default()) } else { list(&target, &pair.target.path).await } };
+    let b = async { if missing { Ok(Inventory::default()) } else { list(&target, &compared).await } };
     let (a, b) = tokio::try_join!(a, b)?;
 
     let key = pair.key();
@@ -149,15 +192,23 @@ pub async fn prepare(
     if let Some(names) = &pair.only {
         baseline.retain(|path, _| names.iter().any(|n| within(path, n)));
     }
+    if let Some(range) = &pair.range {
+        baseline.retain(|path, _| range.paths.contains(path));
+    }
     let mut actions = plan::compare(&a, &b, &baseline, &pair.rules, options)?;
     respect_protection(hub, pair, options.mode, &mut actions)?;
     remember_agreement(hub, &key, &baseline, &actions)?;
     if pair.only.is_some() {
         offer(&target, &pair.target.path, &a, &b, &mut actions).await?;
     }
-    let policy = policy(hub, &pair.source, &pair.target, &pair.rules)?;
-    let mut plan =
-        Plan::new(pair.label.clone(), options.mode, pair.source.clone(), pair.target.clone(), policy, actions);
+    let place = Location {
+        profile: pair.target.profile,
+        path: release.as_ref().map_or_else(|| pair.target.path.clone(), Switch::directory),
+    };
+    let policy = policy(hub, &pair.source, &place, &pair.rules, &pair.steps)?;
+    let mut plan = Plan::new(pair.label.clone(), options.mode, pair.source.clone(), place, policy, actions);
+    plan.revision = pair.range.as_ref().map(|r| Revision::Commit(r.commit.clone()));
+    (plan.steps, plan.release) = (pair.steps.clone(), release);
     if let Some((id, name)) = &pair.project {
         (plan.project_id, plan.target_id) = (Some(*id), Some(name.clone()));
     }
@@ -272,7 +323,16 @@ pub async fn prepare_files(
         Some(id) => format!("{}: {}", describe(&hub.store.profile(id)?), target.path),
         None => target.path.clone(),
     };
-    let pair = Pair { label, project: None, source, target, rules: RuleSet::default(), only: Some(names) };
+    let pair = Pair {
+        label,
+        project: None,
+        source,
+        target,
+        rules: RuleSet::default(),
+        only: Some(names),
+        range: None,
+        steps: Steps::default(),
+    };
     let mut plan = prepare(hub, &pair, Options::new(Mode::Update), cancel, progress).await?.plan;
     // Entries that exist only in the target do not concern this operation.
     plan.actions.retain(|a| a.source.is_some() || a.kind == ActionKind::Blocked);
@@ -326,8 +386,34 @@ pub async fn prepare_deletion(
         Some(id) => format!("{}: {}", describe(&hub.store.profile(id)?), root.path),
         None => root.path.clone(),
     };
-    let policy = policy(hub, root, root, &rules)?;
+    let policy = policy(hub, root, root, &rules, &Steps::default())?;
     Ok(Plan::new(t!("deploy.deleting", path = label), Mode::Update, root.clone(), root.clone(), policy, actions))
+}
+
+/// Finds chosen files without listing whole directories.
+async fn listed(backend: &dyn Backend, root: &str, range: &Changes, cancel: &CancellationToken) -> Result<Inventory> {
+    let mut found = futures::stream::iter(range.paths.iter().map(|path| async move {
+        let entry = match paths::join(root, path) {
+            Ok(full) => backend.stat(&full).await,
+            Err(e) => Err(e),
+        };
+        (path, entry)
+    }))
+    .boxed()
+    .buffer_unordered(PARALLEL);
+    let mut out = Inventory::default();
+    while let Some((path, entry)) = found.next().await {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match entry {
+            Ok(Some(entry)) => drop(out.entries.insert(path.clone(), entry)),
+            Ok(None) => {}
+            Err(e @ (Error::Connection(_) | Error::Auth(_))) => return Err(e),
+            Err(e) => drop(out.unreadable.insert(path.clone(), e.message())),
+        }
+    }
+    Ok(out)
 }
 
 fn within(path: &str, name: &str) -> bool {
@@ -376,12 +462,18 @@ fn remember_agreement(hub: &Hub, key: &str, baseline: &plan::Baseline, actions: 
 /// Whether the plan needs more than the command that created it.
 pub fn needs_consent(plan: &Plan, target: Option<&Profile>) -> bool {
     let s = plan.summary();
+    if plan.release.as_ref().is_some_and(|r| r.back) {
+        return true;
+    }
     let replaces = plan
         .actions
         .iter()
         .any(|a| matches!(a.kind, ActionKind::Replace | ActionKind::ReplaceBack | ActionKind::Resume));
     (s.writes + s.deletes > 0)
-        && (s.deletes > 0 || replaces || target.is_some_and(|p| p.environment == Environment::Prod))
+        && (s.deletes > 0
+            || replaces
+            || !plan.steps.is_empty()
+            || target.is_some_and(|p| p.environment == Environment::Prod))
 }
 
 pub struct Run<'a> {
@@ -401,8 +493,8 @@ pub struct Run<'a> {
 pub async fn execute(run: &Run<'_>, plan: Uuid) -> Result<Deployment> {
     let hub = run.hub;
     let stored = hub.store.plan(plan)?;
-    let rules = current_rules(hub, &stored.plan)?;
-    let policy = policy(hub, &stored.plan.source, &stored.plan.target, &rules)?;
+    let (rules, steps) = current_terms(hub, &stored.plan)?;
+    let policy = policy(hub, &stored.plan.source, &stored.plan.target, &rules, &steps)?;
     stored.plan.check(&policy, &stored.digest, Utc::now())?;
     for (side, changed) in
         [(&stored.plan.target, writes(&stored.plan, false)), (&stored.plan.source, writes(&stored.plan, true))]
@@ -440,6 +532,8 @@ pub async fn execute(run: &Run<'_>, plan: Uuid) -> Result<Deployment> {
         code: 6,
         error: Some(msg!("deploy.unfinished")),
         items: Vec::new(),
+        steps: Vec::new(),
+        release: plan.release.clone(),
     };
     hub.store.save_deployment(&report)?;
     let result = apply(run, &plan, &mut report).await;
@@ -455,9 +549,10 @@ pub async fn execute(run: &Run<'_>, plan: Uuid) -> Result<Deployment> {
 }
 
 fn writes(plan: &Plan, back: bool) -> bool {
-    plan.actions.iter().any(|a| {
-        a.kind.changes_something() && matches!(a.kind, ActionKind::CreateBack | ActionKind::ReplaceBack) == back
-    })
+    (!back && plan.release.is_some())
+        || plan.actions.iter().any(|a| {
+            a.kind.changes_something() && matches!(a.kind, ActionKind::CreateBack | ActionKind::ReplaceBack) == back
+        })
 }
 
 type Failure = (i32, Message);
@@ -466,11 +561,78 @@ fn failure(e: Error) -> Failure {
     (e.exit_code(), e.message())
 }
 
-/// Returns the first problem of individual files, or fails when nothing ran.
+/// Carries out the whole plan and notes its steps, also those that failed.
 async fn apply(run: &Run<'_>, plan: &Plan, report: &mut Deployment) -> Result<Option<Failure>, Failure> {
+    let mut steps = Runner { hub: run.hub, plan, job: report.id, cancel: run.cancel, done: Vec::new() };
+    let mut waiting = plan.release.as_ref();
+    let result = carry_out(run, plan, report, &mut steps, &mut waiting).await;
+    if let Some(unused) = waiting.filter(|s| !s.back) {
+        steps.abandon(unused).await;
+    }
+    report.steps = steps.done;
+    result
+}
+
+/// `waiting` is emptied as soon as the release serves the site.
+async fn carry_out(
+    run: &Run<'_>,
+    plan: &Plan,
+    report: &mut Deployment,
+    steps: &mut Runner<'_>,
+    waiting: &mut Option<&Switch>,
+) -> Result<Option<Failure>, Failure> {
+    if let Some(s) = waiting.filter(|s| s.back) {
+        steps.switch(s).await.map_err(failure)?;
+        *waiting = None;
+        forget(run.hub, plan).map_err(failure)?;
+    } else {
+        if let Some(s) = *waiting {
+            steps.begin(s).await.map_err(failure)?;
+        }
+        steps.commands(Stage::Before).await.map_err(failure)?;
+        let mut sent = send(run, plan, report).await?;
+        // Files of a release that never served the site are not a common state.
+        if waiting.is_none() {
+            record(run.hub, plan, &mut sent).await.map_err(failure)?;
+        }
+        if sent.problem.is_some() {
+            return Ok(sent.problem);
+        }
+        if let Some(s) = *waiting {
+            steps.share(s).await.map_err(failure)?;
+        }
+        steps.commands(Stage::After).await.map_err(failure)?;
+        if let Some(s) = *waiting {
+            steps.switch(s).await.map_err(failure)?;
+            *waiting = None;
+            record(run.hub, plan, &mut sent).await.map_err(failure)?;
+        }
+    }
+    steps.commands(Stage::Live).await.map_err(failure)?;
+    steps.check().await.map_err(failure)?;
+    if let Some(s) = plan.release.as_ref().filter(|s| !s.back) {
+        steps.prune(s).await.map_err(failure)?;
+    }
+    Ok(None)
+}
+
+/// Results of sending and deleting files.
+struct Sent<'a> {
+    /// First problem of individual files.
+    problem: Option<Failure>,
+    published: Vec<(&'a Action, Option<Signature>)>,
+    removed: Vec<&'a Action>,
+    copies: Vec<Backup>,
+}
+
+async fn send<'a>(run: &Run<'_>, plan: &'a Plan, report: &mut Deployment) -> Result<Sent<'a>, Failure> {
     let hub = run.hub;
     let actions: Vec<&Action> = plan.actions.iter().filter(|a| a.kind.changes_something()).collect();
-    let copies = save_copies(run, plan, &actions, report.id).await.map_err(failure)?;
+    // The previous release stays on the server, so it needs no copies.
+    let copies = match &plan.release {
+        Some(_) => Vec::new(),
+        None => save_copies(run, plan, &actions, report.id).await.map_err(failure)?,
+    };
 
     let mut transfers = Vec::new();
     let mut by_id = HashMap::new();
@@ -546,11 +708,30 @@ async fn apply(run: &Run<'_>, plan: &Plan, report: &mut Deployment) -> Result<Op
             error,
         });
     }
-    record(hub, plan, &published, &removed, copies).await.map_err(failure)?;
     if problem.is_none() && run.cancel.is_cancelled() {
         problem = Some(failure(Error::Cancelled));
     }
-    Ok(problem)
+    Ok(Sent { problem, published, removed, copies })
+}
+
+/// Common state of a target, which for releases does not depend on their names.
+fn anchor(plan: &Plan) -> Location {
+    let path = plan.release.as_ref().map_or(&plan.target.path, |s| &s.root);
+    Location { profile: plan.target.profile, path: path.clone() }
+}
+
+/// Directory of the project a plan belongs to.
+fn origin(hub: &Hub, plan: &Plan) -> Option<Location> {
+    let project = hub.store.find_project(&plan.project_id?.to_string()).ok()?;
+    Some(Location { profile: None, path: local::from_native(Path::new(&project.local_root)) })
+}
+
+/// Drops the common state after the site returned to other files.
+fn forget(hub: &Hub, plan: &Plan) -> Result<()> {
+    let Some(origin) = origin(hub, plan) else { return Ok(()) };
+    let key = pair_key(&origin, &anchor(plan));
+    let gone = hub.store.baseline(&key)?.into_keys().map(|path| (path, None)).collect();
+    hub.store.update_baseline(&key, &gone)
 }
 
 /// Both ends of an action in the direction of the data.
@@ -562,6 +743,19 @@ fn ends(plan: &Plan, a: &Action) -> Result<(Location, Location)> {
     } else {
         (source, target)
     })
+}
+
+/// Differences between the text of a file before and after the plan.
+pub async fn difference(hub: &Hub, plan: &Plan, path: &str) -> Result<String> {
+    let action = plan.actions.iter().find(|a| a.path == path).ok_or_else(|| Error::NotFound(path.into()))?;
+    let (new, mut old) = ends(plan, action)?;
+    // A new release begins with the files of the current one.
+    if let Some((s, from)) = plan.release.as_ref().and_then(|s| Some((s, s.from.clone()?))) {
+        let current = Switch { id: from, ..s.clone() };
+        old.path = paths::join(&current.directory(), &action.path)?;
+    }
+    let (old, new) = tokio::try_join!(crate::ops::text(hub, &old), crate::ops::text(hub, &new))?;
+    Ok(plikret_core::text::unified(&old.text, &new.text, &action.path, &action.path))
 }
 
 fn transfer(run: &Run<'_>, plan: &Plan, a: &Action, job: Uuid) -> Result<Transfer> {
@@ -583,6 +777,14 @@ fn transfer(run: &Run<'_>, plan: &Plan, a: &Action, job: Uuid) -> Result<Transfe
 async fn remove(hub: &Hub, plan: &Plan, a: &Action) -> Result<()> {
     let target = hub.open(plan.target.profile, Access::Write).await?;
     let path = place(&plan.target, &a.path)?.path;
+    // The plan may be old, and a file that is back in the source has to stay.
+    if plan.mode == Mode::Mirror {
+        let source = hub.open(plan.source.profile, Access::Read).await?;
+        let origin = place(&plan.source, &a.path)?.path;
+        if source.stat(&origin).await?.is_some() {
+            return Err(Error::Conflict(msg!("deploy.changed", path = origin)));
+        }
+    }
     match (target.stat(&path).await?, &a.target) {
         (None, _) => Ok(()),
         (Some(now), Some(expected)) if now.kind == EntryKind::File && now.signature().same_state(expected) => {
@@ -598,6 +800,49 @@ pub fn copy_path(backups: &Path, copy: &Backup) -> PathBuf {
 }
 
 /// Saves everything the plan is going to replace or delete.
+/// Setting with the number of days after which old copies are removed.
+pub const BACKUP_DAYS: &str = "backup-days";
+
+/// Removes copies made by deployments before the given moment. Copies of the
+/// last deployment of every target stay, so it can always be withdrawn.
+/// Returns the number of files and their size.
+pub fn clean(store: &Store, backups: &Path, before: DateTime<Utc>) -> Result<(usize, u64)> {
+    let all = store.backups()?;
+    let jobs: HashSet<Uuid> = all.iter().map(|c| c.job).collect();
+    let mut targets = HashSet::new();
+    // Deployments come from the newest one.
+    let mut kept: HashSet<Uuid> = HashSet::new();
+    for d in store.deployments(None, None, usize::MAX)? {
+        if d.finished.is_none() || (jobs.contains(&d.id) && targets.insert((d.target.profile, d.target.path))) {
+            kept.insert(d.id);
+        }
+    }
+    let (mut count, mut bytes) = (0, 0);
+    let mut touched = HashSet::new();
+    for copy in all.iter().filter(|c| c.created < before && !kept.contains(&c.job)) {
+        match std::fs::remove_file(copy_path(backups, copy)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        store.delete_backup(copy.id)?;
+        (count, bytes) = (count + 1, bytes + copy.size);
+        touched.insert(copy.job);
+    }
+    for job in touched {
+        // Fails when newer copies are still inside, which is expected.
+        let _ = std::fs::remove_dir(backups.join(job.to_string()));
+    }
+    Ok((count, bytes))
+}
+
+/// Does the cleaning chosen in the settings, if any.
+pub fn clean_by_settings(store: &Store, backups: &Path) -> Result<(usize, u64)> {
+    match store.setting::<u32>(BACKUP_DAYS)?.unwrap_or(0) {
+        0 => Ok((0, 0)),
+        days => clean(store, backups, Utc::now() - chrono::Duration::days(i64::from(days))),
+    }
+}
+
 async fn save_copies(run: &Run<'_>, plan: &Plan, actions: &[&Action], job: Uuid) -> Result<Vec<Backup>> {
     let old = |a: &Action| {
         // Every byte of a continued file stays where it is.
@@ -687,13 +932,8 @@ async fn save_copy(run: &Run<'_>, copy: &mut Backup, expected: &Signature) -> Re
 }
 
 /// Stores the new common state and the state left by the change.
-async fn record(
-    hub: &Hub,
-    plan: &Plan,
-    published: &[(&Action, Option<Signature>)],
-    removed: &[&Action],
-    mut copies: Vec<Backup>,
-) -> Result<()> {
+async fn record(hub: &Hub, plan: &Plan, sent: &mut Sent<'_>) -> Result<()> {
+    let Sent { published, removed, copies, .. } = sent;
     let after: HashMap<String, Option<Signature>> = futures::stream::iter(published.iter().map(|(a, _)| async move {
         let written = ends(plan, a)?.1;
         let state = hub.open(written.profile, Access::Read).await?.stat(&written.path).await?;
@@ -707,11 +947,13 @@ async fn record(
 
     let mut agreed = BTreeMap::new();
     let restoring = matches!(plan.revision, Some(Revision::Restore(_)));
-    for (a, source) in published {
+    // Files of a commit are taken from the directory of the project.
+    let replaced = matches!(plan.revision, Some(Revision::Restore(_) | Revision::Artifact(_)));
+    for (a, source) in &*published {
         let back = matches!(a.kind, ActionKind::CreateBack | ActionKind::ReplaceBack);
         let state = match (source.clone(), after.get(&a.path).cloned().flatten()) {
             // Content restored from a copy has no counterpart in the source.
-            _ if plan.revision.is_some() => None,
+            _ if replaced => None,
             // The new name exists only in the target.
             _ if a.kind == ActionKind::Rename => None,
             (Some(from), Some(to)) => Some(if back { (to, from) } else { (from, to) }),
@@ -720,23 +962,15 @@ async fn record(
         agreed.insert(a.path.clone(), state);
     }
     agreed.extend(removed.iter().map(|a| (a.path.clone(), None)));
-    let origin = match (&plan.revision, plan.project_id) {
-        (Some(_), Some(project)) => hub
-            .store
-            .find_project(&project.to_string())
-            .ok()
-            .map(|p| Location { profile: None, path: local::from_native(Path::new(&p.local_root)) }),
-        (Some(_), None) => None,
-        (None, _) => Some(plan.source.clone()),
-    };
+    let origin = if replaced { origin(hub, plan) } else { Some(plan.source.clone()) };
     if let Some(origin) = origin {
-        hub.store.update_baseline(&pair_key(&origin, &plan.target), &agreed)?;
+        hub.store.update_baseline(&pair_key(&origin, &anchor(plan)), &agreed)?;
     }
     if restoring || !copies.is_empty() {
-        for copy in &mut copies {
+        for copy in &mut *copies {
             copy.after = after.get(&copy.relative).cloned().flatten();
         }
-        hub.store.save_backups(&copies)?;
+        hub.store.save_backups(copies)?;
     }
     Ok(())
 }
@@ -753,6 +987,15 @@ pub async fn prepare_restore(
     withdraw: bool,
 ) -> Result<Plan> {
     let done = hub.store.deployment(job)?;
+    if let Some(release) = &done.release {
+        if !selection.is_empty() {
+            return Err(Error::Unsupported(msg!("steps.whole_release")));
+        }
+        let from = release.from.clone().ok_or_else(|| Error::NotFound(msg!("steps.first_release")))?;
+        let back = Switch { root: release.root.clone(), id: from, from: Some(release.id.clone()), back: true };
+        return prepare_switch(hub, (done.project, done.target_id), done.target.profile, &done.label, back, Some(job))
+            .await;
+    }
     let changed: HashMap<&str, &Item> =
         done.items.iter().filter(|i| i.state == TransferState::Done).map(|i| (i.path.as_str(), i)).collect();
     // An interrupted run has no complete list of results.
@@ -817,6 +1060,56 @@ pub async fn prepare_restore(
     );
     (plan.project_id, plan.target_id) = (done.project, done.target_id.clone());
     plan.revision = Some(Revision::Restore(job));
-    plan.policy = policy(hub, &plan.source, &plan.target, &current_rules(hub, &plan)?)?;
+    let (rules, steps) = current_terms(hub, &plan)?;
+    plan.policy = policy(hub, &plan.source, &plan.target, &rules, &steps)?;
     Ok(plan)
+}
+
+/// Plan that makes an existing release serve the site again.
+async fn prepare_switch(
+    hub: &Hub,
+    (project, target): (Option<Uuid>, Option<String>),
+    profile: Option<Uuid>,
+    label: &str,
+    switch: Switch,
+    undone: Option<Uuid>,
+) -> Result<Plan> {
+    let profile = profile.ok_or_else(|| Error::Unsupported(msg!("feature.commands")))?;
+    let now = steps::current(hub, profile, &switch.root, &CancellationToken::new()).await?;
+    if now != switch.from {
+        return Err(Error::Conflict(msg!("steps.other_release")));
+    }
+    if !steps::releases(hub, profile, &switch.root).await?.contains(&switch.id) {
+        return Err(Error::NotFound(msg!("steps.no_release", path = switch.id)));
+    }
+    let place = Location { profile: Some(profile), path: switch.directory() };
+    let label = t!("steps.returning", label, id = switch.id);
+    let mut plan = Plan::new(label, Mode::Update, place.clone(), place, String::new(), Vec::new());
+    (plan.project_id, plan.target_id) = (project, target);
+    plan.revision = undone.map(Revision::Restore);
+    let (rules, steps) = current_terms(hub, &plan)?;
+    plan.policy = policy(hub, &plan.source, &plan.target, &rules, &steps)?;
+    // Commands meant for a new version do not concern an old one.
+    plan.steps = Steps { before: Vec::new(), after: Vec::new(), ..steps };
+    plan.release = Some(switch);
+    Ok(plan)
+}
+
+/// Plan that returns to the given release, or to the one before the current.
+pub async fn prepare_return(hub: &Hub, project: &Project, target: &str, id: Option<&str>) -> Result<Plan> {
+    let gone = || Error::NotFound(msg!("deploy.no_target", target, project = project.name));
+    let t = project.targets.get(target).ok_or_else(gone)?;
+    let root = paths::normalize(&t.root)?;
+    let from = steps::current(hub, t.profile, &root, &CancellationToken::new()).await?;
+    let from = from.ok_or_else(|| Error::NotFound(msg!("steps.first_release")))?;
+    let id = match id {
+        Some(id) => id.to_owned(),
+        None => {
+            let older = steps::releases(hub, t.profile, &root).await?.into_iter().find(|r| *r < from);
+            older.ok_or_else(|| Error::NotFound(msg!("steps.first_release")))?
+        }
+    };
+    let label = format!("{} / {target} ({})", project.name, describe(&hub.store.profile(t.profile)?));
+    let switch = Switch { root, id, from: Some(from), back: true };
+    prepare_switch(hub, (Some(project.id), Some(target.into())), Some(t.profile), &label, switch, None).await
 }

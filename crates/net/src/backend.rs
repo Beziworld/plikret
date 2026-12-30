@@ -8,8 +8,8 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use plikret_core::model::{Entry, Profile};
 use plikret_core::{Error, Result, msg};
-use russh::Channel;
 use russh::client::Msg;
+use russh::{Channel, ChannelMsg};
 use zeroize::Zeroizing;
 
 use crate::proxy::Network;
@@ -26,12 +26,22 @@ pub struct Capabilities {
     pub atomic_upload: bool,
     pub modes: bool,
     pub set_modified: bool,
+    /// Large files are sent in parts that survive a broken connection.
+    pub resume_parts: bool,
     /// Copies within the server do not pass through this computer.
     pub server_copy: bool,
     /// The server can compute a content digest.
     pub checksum: bool,
     /// Line endings can be converted during a transfer.
     pub text: bool,
+}
+
+/// Part of an unfinished upload confirmed by the storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub number: u32,
+    pub length: u64,
+    pub tag: String,
 }
 
 /// Sequential reader of remote content.
@@ -67,6 +77,27 @@ pub trait Backend: Send + Sync {
     async fn stat(&self, path: &str) -> Result<Option<Entry>>;
 
     async fn read(&self, path: &str, offset: u64) -> Result<Box<dyn Source>>;
+
+    /// Starts an upload in parts and returns its identifier. `None` means that
+    /// the file is small enough to be sent at once.
+    async fn begin_parts(&self, _path: &str, _size: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Parts from which an upload can continue, without gaps.
+    async fn parts(&self, _path: &str, _upload: &str, _size: u64) -> Result<Vec<Part>> {
+        Ok(Vec::new())
+    }
+
+    /// Continues an upload after the given parts.
+    async fn write_parts(&self, _: &str, _upload: &str, _done: Vec<Part>, _size: u64) -> Result<Box<dyn Sink>> {
+        Err(Error::Unsupported(msg!("feature.resume")))
+    }
+
+    /// Removes the parts of an upload that will not be continued.
+    async fn abort_parts(&self, _path: &str, _upload: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Opens a file for writing at `offset`; zero replaces existing content.
     async fn write(&self, path: &str, offset: u64, size: u64) -> Result<Box<dyn Sink>>;
@@ -116,6 +147,21 @@ pub trait Backend: Send + Sync {
     /// Opens a terminal with a shell, together with its first output.
     async fn shell(&self, _size: shell::Size) -> Result<(Channel<Msg>, Vec<Bytes>)> {
         Err(Error::Unsupported(msg!("feature.shell")))
+    }
+
+    /// Starts a command. Messages that came before the answer are returned too.
+    async fn exec(&self, _command: &str) -> Result<(Channel<Msg>, Vec<ChannelMsg>)> {
+        Err(Error::Unsupported(msg!("feature.commands")))
+    }
+
+    /// Starts a command of this program that only reads.
+    async fn examine(&self, command: &str) -> Result<(Channel<Msg>, Vec<ChannelMsg>)> {
+        self.exec(command).await
+    }
+
+    /// Connects to an address reachable from the server.
+    async fn forward(&self, _host: &str, _port: u16) -> Result<Channel<Msg>> {
+        Err(Error::Unsupported(msg!("feature.tunnel")))
     }
 
     /// Tells the server that the connection is still needed.

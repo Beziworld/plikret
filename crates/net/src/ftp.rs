@@ -19,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 use crate::backend::{Backend, Capabilities, Context, Credentials, Sink, Source, TIMEOUT, timed};
+use crate::reach::{Answer, Listening};
 use crate::sftp::replace_in_steps;
 use crate::tls;
 use crate::trust::host_id;
@@ -42,6 +43,10 @@ pub struct Ftp {
     mlst: bool,
     mfmt: bool,
     hash: bool,
+    /// Encoding of names, when it is not UTF-8.
+    charset: Option<&'static encoding_rs::Encoding>,
+    /// Present when servers reach this computer in a way set by the user.
+    listening: Option<Listening>,
     /// Type of content announced to the server.
     text: AtomicBool,
 }
@@ -141,17 +146,33 @@ impl Ftp {
             chosen => chosen == FtpMode::Active,
         };
         // A server cannot reach this computer through a proxy.
-        if active && network.is_direct() {
+        let active = active && network.is_direct();
+        let listening = if active && !network.reach.is_default() {
+            let local = control.get_ref().await.local_addr()?;
+            let encrypted = profile.protocol != Protocol::Ftp;
+            Some(Listening::new(
+                &network.reach,
+                local.ip(),
+                peer.ip(),
+                encrypted.then(|| tls.config.clone()),
+                &profile.host,
+            )?)
+        } else {
+            None
+        };
+        if active {
             control = control.active_mode(ACTIVE_WAIT);
         } else {
             let v6 = if network.is_direct() { peer.is_ipv6() } else { profile.host.contains(':') };
             control.set_mode(if v6 { Mode::ExtendedPassive } else { Mode::Passive });
         }
+        let mut charset = None;
         timed(async {
             if let Some(label) = &profile.encoding {
                 let encoding = encoding_rs::Encoding::for_label(label.as_bytes())
                     .ok_or_else(|| Error::invalid(msg!("net.unknown_encoding", name = label)))?;
                 control.set_encoding(Charset(encoding)).await;
+                charset = Some(encoding);
             }
             let (user, password) = match (&profile.auth, &secrets.password) {
                 (Auth::Anonymous, _) => ("anonymous", "plikret@"),
@@ -184,6 +205,8 @@ impl Ftp {
                 control: Arc::new(Mutex::new(control)),
                 broken: Arc::new(AtomicBool::new(false)),
                 sessions: tls.sessions.clone(),
+                listening,
+                charset,
                 text: AtomicBool::new(false),
             })
         })
@@ -205,11 +228,15 @@ impl Ftp {
         let mut control = self.control.clone().lock_owned().await;
         let position = usize::try_from(offset).map_err(|_| Error::invalid(msg!("net.too_large")))?;
         self.announce(&mut control, text).await?;
-        self.command(path, control.resume_transfer(position)).await?;
-        let stream = self.command(path, control.retr_as_stream(path)).await?;
+        let stream = if let Some(listening) = &self.listening {
+            Channel::Own(self.command(path, listening.open(&mut control, &format!("RETR {path}"), offset)).await?)
+        } else {
+            self.command(path, control.resume_transfer(position)).await?;
+            Channel::Library(self.command(path, control.retr_as_stream(path)).await?)
+        };
         Ok(Box::new(FtpSource {
             stream: Some(stream),
-            _control: control,
+            control,
             broken: self.broken.clone(),
             path: path.into(),
             endings: (text && !cfg!(windows)).then(Endings::default),
@@ -225,18 +252,26 @@ impl Ftp {
             if size as u64 != offset {
                 return Err(Error::Conflict(msg!("net.part_length", path)));
             }
-            self.command(path, control.append_with_stream(path)).await?
+            self.send("APPE", path, &mut control).await?
         } else {
-            self.command(path, control.put_with_stream(path)).await?
+            self.send("STOR", path, &mut control).await?
         };
         Ok(Box::new(FtpSink {
             stream,
-            _control: control,
+            control,
             broken: self.broken.clone(),
             sessions: self.sessions.clone(),
             path: path.into(),
             endings: (text && !cfg!(windows)).then(Endings::default),
         }))
+    }
+
+    async fn send(&self, verb: &str, path: &str, control: &mut Control) -> Result<Channel> {
+        Ok(match &self.listening {
+            Some(l) => Channel::Own(self.command(path, l.open(control, &format!("{verb} {path}"), 0)).await?),
+            None if verb == "APPE" => Channel::Library(self.command(path, control.append_with_stream(path)).await?),
+            None => Channel::Library(self.command(path, control.put_with_stream(path)).await?),
+        })
     }
 
     async fn lock(&self) -> MutexGuard<'_, Control> {
@@ -403,6 +438,7 @@ impl Backend for Ftp {
             set_modified: self.mfmt,
             checksum: self.hash,
             atomic_upload: false,
+            resume_parts: false,
             server_copy: false,
             text: true,
         }
@@ -418,7 +454,26 @@ impl Backend for Ftp {
         let mut control = self.lock().await;
         // Changing the directory avoids ambiguous arguments of LIST.
         self.command(path, control.cwd(path)).await?;
-        let lines = if self.mlst {
+        let lines = if let Some(listening) = &self.listening {
+            let verb = if self.mlst { "MLSD" } else { "LIST" };
+            let work = async {
+                let mut stream = listening.open(&mut control, verb, 0).await?;
+                let mut raw = Vec::new();
+                stream.read_to_end(&mut raw).await.map_err(FtpError::ConnectionError)?;
+                drop(stream);
+                control.read_response_in(&COMPLETE).await?;
+                Ok(raw)
+            };
+            let raw = self.command(path, work).await?;
+            let decode = |line: &[u8]| {
+                self.charset.map_or_else(
+                    || String::from_utf8_lossy(line).into(),
+                    |c| suppaftp::Encoding::decode(&Charset(c), line),
+                )
+            };
+            let raw_lines = raw.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+            raw_lines.filter(|l| !l.is_empty()).map(decode).collect::<Vec<String>>()
+        } else if self.mlst {
             self.command(path, control.mlsd(None)).await?
         } else {
             self.command(path, control.list(None)).await?
@@ -566,11 +621,52 @@ impl Backend for Ftp {
     }
 }
 
+/// Replies that confirm a finished transfer.
+const COMPLETE: [Status; 2] = [Status::ClosingDataConnection, Status::RequestedFileActionOk];
+
+/// Data connection opened by the library or by the server on a chosen port.
+enum Channel {
+    Library(TransferStream<AsyncRustlsStream>),
+    Own(Answer),
+}
+
+impl Channel {
+    async fn read(&mut self, buffer: &mut BytesMut) -> std::io::Result<usize> {
+        match self {
+            Self::Library(s) => s.read_buf(buffer).await,
+            Self::Own(s) => s.read_buf(buffer).await,
+        }
+    }
+
+    async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Library(s) => s.write_all(data).await,
+            Self::Own(s) => s.write_all(data).await,
+        }
+    }
+
+    /// Closes the connection and waits for the final reply.
+    async fn finish(self, control: &mut Control) -> Result<(), FtpError> {
+        match self {
+            Self::Library(s) => s.finish().await,
+            Self::Own(mut s) => {
+                let closed = s.shutdown().await;
+                drop(s);
+                control.read_response_in(&COMPLETE).await?;
+                // The server may close its side first after a download.
+                closed
+                    .or_else(|e| if e.kind() == std::io::ErrorKind::NotConnected { Ok(()) } else { Err(e) })
+                    .map_err(FtpError::ConnectionError)
+            }
+        }
+    }
+}
+
 /// The control connection stays locked until the transfer ends, because the
 /// protocol allows only one operation at a time.
 struct FtpSource {
-    stream: Option<TransferStream<AsyncRustlsStream>>,
-    _control: OwnedMutexGuard<Control>,
+    stream: Option<Channel>,
+    control: OwnedMutexGuard<Control>,
     broken: Arc<AtomicBool>,
     path: String,
     /// Present when line endings of the network differ from the local ones.
@@ -582,7 +678,7 @@ impl Source for FtpSource {
     async fn next(&mut self) -> Result<Option<Bytes>> {
         let Some(stream) = &mut self.stream else { return Ok(None) };
         let mut buffer = BytesMut::with_capacity(CHUNK);
-        let read = tokio::time::timeout(STALL, stream.read_buf(&mut buffer))
+        let read = tokio::time::timeout(STALL, stream.read(&mut buffer))
             .await
             .map_err(std::io::Error::from)
             .and_then(|r| r)
@@ -595,7 +691,7 @@ impl Source for FtpSource {
         }
         // Only the final reply tells a complete file from a broken connection.
         if let Some(stream) = self.stream.take() {
-            timed(async { stream.finish().await.map_err(|e| explain(e, &self.path)) }).await?;
+            timed(async { stream.finish(&mut self.control).await.map_err(|e| explain(e, &self.path)) }).await?;
         }
         // A carriage return at the very end does not belong to a line ending.
         Ok(self.endings.take().filter(|e| e.after_return).map(|_| Bytes::from_static(b"\r")))
@@ -613,8 +709,8 @@ impl Drop for FtpSource {
 }
 
 struct FtpSink {
-    stream: TransferStream<AsyncRustlsStream>,
-    _control: OwnedMutexGuard<Control>,
+    stream: Channel,
+    control: OwnedMutexGuard<Control>,
     broken: Arc<AtomicBool>,
     sessions: Arc<tls::ControlSessions>,
     path: String,
@@ -628,7 +724,7 @@ impl Sink for FtpSink {
             Some(endings) => endings.outgoing(&data).into(),
             None => data,
         };
-        let result = tokio::time::timeout(STALL, self.stream.write_all(&data))
+        let result = tokio::time::timeout(STALL, self.stream.write(&data))
             .await
             .map_err(std::io::Error::from)
             .and_then(|r| r)
@@ -637,11 +733,11 @@ impl Sink for FtpSink {
     }
 
     async fn finish(self: Box<Self>) -> Result<bool> {
-        let Self { mut stream, _control, broken, sessions, path, endings: _ } = *self;
+        let Self { mut stream, mut control, broken, sessions, path, endings: _ } = *self;
         // An upload never reads content, so new session tickets have to be
         // collected explicitly before the data connection is closed.
         if sessions.exhausted() {
-            let mut nothing = [0; 1];
+            let mut nothing = BytesMut::with_capacity(1);
             let _ = tokio::time::timeout(TICKET_WAIT, async {
                 loop {
                     let read = tokio::time::timeout(Duration::from_millis(10), stream.read(&mut nothing)).await;
@@ -652,7 +748,7 @@ impl Sink for FtpSink {
             })
             .await;
         }
-        let result = tokio::time::timeout(STALL, stream.finish())
+        let result = tokio::time::timeout(STALL, stream.finish(&mut control))
             .await
             .map_err(|_| Error::Connection(msg!("net.no_confirmation")))
             .and_then(|r| r.map_err(|e| explain(e, &path)));

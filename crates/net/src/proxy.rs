@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use base64::Engine as _;
-use plikret_core::connection::{self, FtpProxy, FtpProxyKind, Proxy, ProxyKind};
+use plikret_core::connection::{self, FtpProxy, FtpProxyKind, Proxy, ProxyKind, Reach};
 use plikret_core::model::Profile;
 use plikret_core::store::Store;
 use plikret_core::vault::Vault;
@@ -27,6 +27,7 @@ pub struct Network {
     pub ftp_password: Option<Zeroizing<String>>,
     /// FTP servers open data connections unless a profile says otherwise.
     pub ftp_active: bool,
+    pub reach: Reach,
 }
 
 impl Network {
@@ -45,6 +46,7 @@ impl Network {
             proxy,
             ftp_proxy,
             ftp_active: store.setting(connection::FTP_ACTIVE)?.unwrap_or(false),
+            reach: store.setting(connection::FTP_REACH)?.unwrap_or_default(),
         })
     }
 

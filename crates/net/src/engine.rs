@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::Backend;
+use crate::backend::Part;
 use crate::hub::{Access, Hub, Lease};
 
 pub const PART_SUFFIX: &str = ".plikret-part";
@@ -47,11 +48,19 @@ pub fn prepare(t: &mut Transfer) {
 /// Performs a prepared transfer and stores the outcome in it.
 ///
 /// A cancelled transfer keeps its part file, so it can be continued.
-pub async fn run(hub: &Hub, t: &mut Transfer, progress: &Progress, cancel: &CancellationToken) -> Result<()> {
+/// `keep` stores the transfer during the attempt, when it holds something that
+/// would otherwise be lost after a crash.
+pub async fn run(
+    hub: &Hub,
+    t: &mut Transfer,
+    progress: &Progress,
+    cancel: &CancellationToken,
+    keep: &(dyn Fn(&Transfer) + Send + Sync),
+) -> Result<()> {
     let mut publishing = false;
     let result = tokio::select! {
         () = cancel.cancelled() => Err(Error::Cancelled),
-        result = perform(hub, t, progress, &mut publishing) => result,
+        result = perform(hub, t, progress, &mut publishing, keep) => result,
     };
     let result = match result {
         // The answer to the final step was lost; the server knows the truth.
@@ -67,7 +76,7 @@ pub async fn run(hub: &Hub, t: &mut Transfer, progress: &Progress, cancel: &Canc
         Ok(state) => {
             t.state = *state;
             t.finished = Some(Utc::now());
-            t.part = None;
+            (t.part, t.upload) = (None, None);
         }
         Err(e) => {
             if t.state != TransferState::Uncertain {
@@ -86,8 +95,15 @@ pub async fn run(hub: &Hub, t: &mut Transfer, progress: &Progress, cancel: &Canc
 
 /// Removes data left by a transfer that will not be continued.
 pub async fn discard(hub: &Hub, t: &mut Transfer) -> Result<()> {
-    let Some(part) = t.part.take() else { return Ok(()) };
+    let (part, upload) = (t.part.take(), t.upload.take());
+    if part.is_none() && upload.is_none() {
+        return Ok(());
+    }
     let target = hub.open(t.target.profile, Access::Write).await?;
+    if let Some(upload) = upload {
+        target.abort_parts(&t.target.path, &upload).await?;
+    }
+    let Some(part) = part else { return Ok(()) };
     match target.remove_file(&part).await {
         Err(Error::NotFound(_)) => Ok(()),
         other => other,
@@ -146,7 +162,13 @@ async fn target_state(backend: &dyn Backend, path: &str) -> Result<Option<Entry>
     }
 }
 
-async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &mut bool) -> Result<TransferState> {
+async fn perform(
+    hub: &Hub,
+    t: &mut Transfer,
+    progress: &Progress,
+    publishing: &mut bool,
+    keep: &(dyn Fn(&Transfer) + Send + Sync),
+) -> Result<TransferState> {
     if t.source == t.target {
         return Err(Error::invalid(msg!("transfer.same")));
     }
@@ -155,6 +177,10 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
     let from_state = from.signature();
     if t.source_state.as_ref().is_some_and(|s| !s.same_state(&from_state)) {
         return Err(Error::Conflict(msg!("transfer.source_changed", path = t.source.path)));
+    }
+    if t.source_state.is_none() {
+        // Parts of an earlier version of the file cannot be continued.
+        abandon_upload(&target, t).await;
     }
     t.source_state = Some(from_state.clone());
     t.size = from.size;
@@ -206,7 +232,19 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
         progress.done.store(from.size, Ordering::Relaxed);
         Copied { hash: None, confirmed: false, length: from.size, lines: 0 }
     } else {
-        let offset = if t.append {
+        let mut parts = Vec::new();
+        if caps.resume_parts && !text {
+            parts = confirmed(&source, &target, t).await?;
+            if t.upload.is_none() {
+                t.upload = target.begin_parts(&destination, t.size).await?;
+                if t.upload.is_some() {
+                    keep(t);
+                }
+            }
+        }
+        let offset = if !parts.is_empty() {
+            parts.iter().map(|p| p.length).sum()
+        } else if t.append {
             continued(&source, &target, t, found.as_ref().map_or(0, |f| f.size)).await?
         } else if caps.resume_upload && !direct && !text {
             resume_offset(&source, &target, t, &destination).await?
@@ -216,11 +254,11 @@ async fn perform(hub: &Hub, t: &mut Transfer, progress: &Progress, publishing: &
         t.offset = offset;
         progress.done.store(offset, Ordering::Relaxed);
         let guard = direct.then_some(&found);
-        match copy(hub, &source, &target, t, &destination, offset, text, guard, progress).await {
+        match copy(hub, &source, &target, t, &destination, (offset, parts), text, guard, progress).await {
             // The directory disappeared since it was last seen.
             Err(Error::NotFound(_)) if assumed && !direct => {
                 ensure_dir(&target, &folder.1).await?;
-                copy(hub, &source, &target, t, &destination, offset, text, guard, progress).await?
+                copy(hub, &source, &target, t, &destination, (offset, Vec::new()), text, guard, progress).await?
             }
             other => other?,
         }
@@ -312,6 +350,43 @@ async fn abandon(target: &Lease<'_>, t: &mut Transfer) {
     }
 }
 
+async fn abandon_upload(target: &Lease<'_>, t: &mut Transfer) {
+    if let Some(upload) = t.upload.take() {
+        let _ = target.abort_parts(&t.target.path, &upload).await;
+    }
+}
+
+/// Parts of an interrupted upload that can be continued.
+///
+/// The last one is compared with the source. When it differs, the upload is
+/// removed and the file is sent again.
+async fn confirmed(source: &Lease<'_>, target: &Lease<'_>, t: &mut Transfer) -> Result<Vec<Part>> {
+    let Some(upload) = t.upload.clone() else { return Ok(Vec::new()) };
+    let parts = match target.parts(&t.target.path, &upload, t.size).await {
+        // The storage removes old uploads on its own.
+        Err(Error::NotFound(_)) => {
+            t.upload = None;
+            return Ok(Vec::new());
+        }
+        other => other?,
+    };
+    let Some(last) = parts.last() else { return Ok(parts) };
+    let end: u64 = parts.iter().map(|p| p.length).sum();
+    let mut reader = source.read(&t.source.path, end - last.length).await?;
+    let (mut hash, mut left) = (md5::Context::new(), last.length);
+    while left > 0 {
+        let Some(chunk) = reader.next().await? else { break };
+        let used = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        hash.consume(&chunk[..used]);
+        left -= used as u64;
+    }
+    if left == 0 && last.tag.trim_matches('"').eq_ignore_ascii_case(&format!("{:x}", hash.finalize())) {
+        return Ok(parts);
+    }
+    abandon_upload(target, t).await;
+    Ok(Vec::new())
+}
+
 /// Position from which an interrupted transfer can continue.
 ///
 /// The end of the part file is compared with the source. A difference means
@@ -375,7 +450,7 @@ struct Copied {
     lines: u64,
 }
 
-/// Copies content from `offset`. `guard` is the expected state of a file that
+/// Copies content from `offset`, after the parts confirmed earlier. `guard` is the expected state of a file that
 /// the target replaces at once, without a part file.
 #[allow(clippy::too_many_arguments)]
 async fn copy(
@@ -384,7 +459,7 @@ async fn copy(
     target: &Lease<'_>,
     t: &Transfer,
     path: &str,
-    offset: u64,
+    (offset, parts): (u64, Vec<Part>),
     text: bool,
     guard: Option<&Option<Signature>>,
     progress: &Progress,
@@ -425,8 +500,11 @@ async fn copy(
         Ok(hash.map(|h| hex::encode(h.finalize())))
     };
     let write = async {
-        let mut writer =
-            if text { target.write_text(path, t.size).await? } else { target.write(path, offset, t.size).await? };
+        let mut writer = match &t.upload {
+            _ if text => target.write_text(path, t.size).await?,
+            Some(upload) => target.write_parts(path, upload, parts, t.size).await?,
+            None => target.write(path, offset, t.size).await?,
+        };
         let (mut sent, mut lines) = (offset, 0);
         while let Some(chunk) = receiver.recv().await {
             let length = chunk.len();

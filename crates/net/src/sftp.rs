@@ -25,6 +25,7 @@ use russh_sftp::protocol::{Data, FileAttributes, OpenFlags, SftpHandle, StatusCo
 use zeroize::Zeroizing;
 
 use crate::backend::{Backend, Capabilities, Context, Credentials, Question, Sink, Source, timed};
+use crate::command;
 use crate::shell;
 use crate::trust::{Refusal, host_id};
 
@@ -372,6 +373,7 @@ impl Backend for Sftp {
             set_modified: true,
             checksum: true,
             atomic_upload: false,
+            resume_parts: false,
             server_copy: false,
         }
     }
@@ -502,6 +504,29 @@ impl Backend for Sftp {
                 e => ssh_error(e),
             })?;
             shell::request(channel, size).await
+        })
+        .await
+    }
+
+    async fn exec(&self, command: &str) -> Result<(Channel<Msg>, Vec<ChannelMsg>)> {
+        let command = self.encode(command)?;
+        timed(async {
+            let channel = self.ssh.channel_open_session().await.map_err(|e| match e {
+                russh::Error::ChannelOpenFailure(_) => Error::Unsupported(msg!("ssh.no_commands")),
+                e => ssh_error(e),
+            })?;
+            command::request(channel, command).await
+        })
+        .await
+    }
+
+    async fn forward(&self, host: &str, port: u16) -> Result<Channel<Msg>> {
+        timed(async {
+            let opened = self.ssh.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0).await;
+            opened.map_err(|e| match e {
+                russh::Error::ChannelOpenFailure(_) => Error::Step(msg!("tunnel.refused", host, port)),
+                e => ssh_error(e),
+            })
         })
         .await
     }

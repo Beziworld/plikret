@@ -1,5 +1,6 @@
 //! HTTP client shared by WebDAV and S3.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -14,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::backend::Context;
+use crate::proxy::Network;
 use crate::tls;
 use crate::trust::{Refusal, host_id};
 
@@ -79,6 +81,27 @@ impl Http {
     pub fn explain(&self, e: &reqwest::Error) -> Error {
         self.refusal.explain(self.known.as_ref(), describe(e))
     }
+}
+
+/// Client for addresses outside the site manager. Certificates are verified
+/// by the operating system and no credentials are ever sent.
+pub fn public(network: &Network, follow: redirect::Policy) -> Result<reqwest::Client> {
+    let failed = |e: rustls::Error| Error::Connection(format!("TLS: {e}").into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = rustls_platform_verifier::Verifier::new(provider.clone()).map_err(failed)?;
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(failed)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .redirect(follow)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent("Plikret");
+    network.apply(client)?.build().map_err(|e| describe(&e))
 }
 
 pub fn describe(e: &reqwest::Error) -> Error {

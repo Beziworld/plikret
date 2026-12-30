@@ -518,18 +518,7 @@ impl Panel {
             actions.push(Action::Activate(self.side));
         }
 
-        let mut parts = Vec::new();
-        let mut path = self.place.path.clone();
-        while !path.is_empty() {
-            let parent = paths::parent(&path).to_owned();
-            let name = path[parent.len().min(path.len())..].trim_matches('/').to_owned();
-            let last = parent == path || name.is_empty();
-            parts.push((if last { path.clone() } else { name }, path));
-            if last {
-                break;
-            }
-            path = parent;
-        }
+        let parts = steps(&self.place.path);
         let star = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(24.0, 24.0));
         let font = FontId::proportional(13.0);
         let galleys: Vec<_> = parts
@@ -932,4 +921,36 @@ pub fn tone(environment: Environment) -> Tone {
 
 pub fn environment(ui: &mut Ui, environment: Environment) {
     badge(ui, &environment.label(), tone(environment));
+}
+
+/// Names and paths of a directory and everything above it, from the deepest.
+fn steps(path: &str) -> Vec<(String, String)> {
+    let mut steps = Vec::new();
+    let mut path = path;
+    while !path.is_empty() {
+        let parent = paths::parent(path);
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        let last = parent == path || name.is_empty();
+        steps.push((if last { path } else { name }.to_owned(), path.to_owned()));
+        if last {
+            break;
+        }
+        path = parent;
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_step_has_the_name_of_its_directory() {
+        let names = |path| steps(path).into_iter().map(|(name, _)| name).rev().collect::<Vec<_>>();
+        assert_eq!(names("W:/acme/shop"), ["/", "W:", "acme", "shop"]);
+        assert_eq!(names("W:/"), ["/", "W:"]);
+        assert_eq!(names("/srv/www"), ["/", "srv", "www"]);
+        assert_eq!(names("/"), ["/"]);
+        assert_eq!(steps("W:/acme")[1].1, "W:");
+    }
 }

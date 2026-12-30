@@ -29,7 +29,15 @@ pub fn from_native(path: &Path) -> String {
 }
 
 pub fn to_native(path: &str) -> PathBuf {
-    if cfg!(windows) { PathBuf::from(path.replace('/', "\\")) } else { PathBuf::from(path) }
+    if !cfg!(windows) {
+        return PathBuf::from(path);
+    }
+    let mut path = path.replace('/', "\\");
+    // A drive alone would mean the current directory on it.
+    if path.len() == 2 && path.ends_with(':') {
+        path.push('\\');
+    }
+    PathBuf::from(path)
 }
 
 fn entry(name: String, meta: &std::fs::Metadata) -> Entry {
@@ -232,5 +240,17 @@ impl Sink for LocalSink {
         self.0.flush().await?;
         self.0.sync_data().await?;
         Ok(false)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drive_means_its_main_directory() {
+        assert_eq!(to_native("D:"), PathBuf::from("D:\\"));
+        assert_eq!(to_native("D:/"), PathBuf::from("D:\\"));
+        assert_eq!(to_native("D:/www"), PathBuf::from("D:\\www"));
     }
 }

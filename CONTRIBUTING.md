@@ -42,7 +42,7 @@ $env:PLIKRET_TEST_SSH = ./.github/ssh-server.ps1
 
 ## Rules for changes
 
-- Every write to a server goes through a plan: preconditions, a backup, consent and the journal. Do not add another way to write.
+- File contents are written and deleted only through a plan: preconditions, a backup, consent and the journal. Do not add another way.
 - Passwords belong only in the vault. They must not reach logs, error messages, JSON output or the MCP server.
 - Texts shown to people are in `crates/core/locales/pl.toml` and `en.toml`. A test checks that both files have the same keys.
 - A change in behaviour comes with a test.
@@ -50,9 +50,13 @@ $env:PLIKRET_TEST_SSH = ./.github/ssh-server.ps1
 
 Work on a branch and open a pull request to `master`. Commit subjects follow Conventional Commits, for example `fix: keep the selection after refreshing a folder`.
 
-## Security problems
+## Documentation
 
-Do not describe a vulnerability in a public issue. Use [a private report](https://github.com/Beziworld/plikret/security/advisories/new).
+`README.md` and `docs/pl` have English counterparts in `README.en.md` and `docs/en`. Change both.
+
+`docs/pictures.ps1` creates the pictures in both languages from generated data, without names or paths from your computer.
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Releases
 

@@ -2,12 +2,15 @@
 //! pictures of its views.
 //!
 //! `PLIKRET_APP` is the program built with the feature `screenshots` and
-//! `PLIKRET_PICTURES` an existing directory for the pictures.
+//! `PLIKRET_PICTURES` an existing directory for the pictures. For the
+//! documentation, `PLIKRET_DOCS_LOCAL` and `PLIKRET_DOCS_REMOTE` are empty
+//! directories with neutral paths and `PLIKRET_DOCS_PATH` is the second one as
+//! seen by the SSH server.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{FtpServer, SshServer, content, temp};
@@ -53,6 +56,15 @@ async fn pictures() {
         }
     });
     std::fs::write(site.join("composer.json"), content(2_600)).unwrap();
+
+    let docs = ["LOCAL", "REMOTE", "PATH"].map(|n| std::env::var(format!("PLIKRET_DOCS_{n}")).ok());
+    let (site, server) = match docs {
+        [Some(local), Some(remote), Some(path)] => {
+            documentation(Path::new(&local), Path::new(&remote));
+            (PathBuf::from(local), path)
+        }
+        _ => (site, server),
+    };
 
     let data = DataDir::open(dir.path().join("data")).unwrap();
     let store = Store::open(&data.database()).unwrap();
@@ -103,6 +115,49 @@ async fn pictures() {
     };
     assert!(status.success());
     println!("entries: {count}, highest working set: {} MiB", memory / 1024 / 1024);
+}
+
+/// Creates two versions of a small Laravel project.
+fn documentation(local: &Path, remote: &Path) {
+    const HOUR: u64 = 3600;
+    let now = std::time::SystemTime::now();
+    let put = |root: &Path, name: &str, size: usize, hours: u64| {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content(size)).unwrap();
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(now - std::time::Duration::from_secs(hours * HOUR)).unwrap();
+    };
+    for (name, size) in [
+        ("app/Http/Kernel.php", 2_900),
+        ("config/app.php", 4_600),
+        ("public/css/app.css", 48_300),
+        ("resources/views/home.blade.php", 6_100),
+        ("routes/web.php", 1_250),
+        ("artisan", 1_686),
+        ("vite.config.js", 640),
+    ] {
+        put(local, name, size, 170);
+        put(remote, name, size, 170);
+    }
+    for (name, size, hours) in [
+        ("composer.json", 2_612, 2),
+        ("composer.lock", 301_480, 2),
+        ("package.json", 948, 5),
+        ("README.md", 3_204, 26),
+        ("app/Http/Controllers/CartController.php", 5_340, 3),
+        ("public/images/banner.webp", 1_864_000, 4),
+    ] {
+        put(local, name, size, hours);
+    }
+    for (name, size, hours) in [
+        ("composer.json", 2_410, 170),
+        ("composer.lock", 296_114, 170),
+        ("package.json", 910, 170),
+        ("maintenance.html", 1_120, 400),
+    ] {
+        put(remote, name, size, hours);
+    }
 }
 
 /// Memory of a process in bytes, or 0 when it has just ended.

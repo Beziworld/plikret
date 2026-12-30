@@ -29,29 +29,9 @@ const PAUSE: Duration = Duration::from_secs(3);
 
 type Setup = fn(&mut App, &Context);
 
-const STEPS: [(&str, Setup); 23] = [
-    ("01-files", |app, ctx| {
-        ctx.set_theme(ThemePreference::Dark);
-        app.view = View::Files;
-        let path = std::env::var_os("PLIKRET_DEMO").map(|d| local::from_native(&PathBuf::from(d))).unwrap_or_default();
-        let left = app.panels[0].open(Location { profile: None, path });
-        app.engine.send(left);
-        // Opened as by the user, so the panel starts in the directory of the profile.
-        let demo = app.profiles.iter().find(|p| p.environment == Environment::Test).map(|p| p.id);
-        app.act(vec![Action::Open(1, demo)], ctx);
-    }),
-    ("02-files-open", |app, _| {
-        // The demo server is generated for the pictures, so its key is trusted here.
-        for dialog in std::mem::take(&mut app.dialogs) {
-            if let Dialog::Trust { host, key, fingerprint, .. } = dialog {
-                let _ = app.engine.store.trust_host(&TrustedHost { host, key, fingerprint });
-            }
-        }
-        let right = app.panels[1].refresh();
-        app.engine.send(right);
-        app.reload();
-        app.panels[0].command(Do::SelectAll, &mut Vec::new());
-    }),
+const STEPS: &[(&str, Setup)] = &[
+    ("01-files", open),
+    ("02-files-open", trust),
     ("03-plan", |app, _| {
         app.dialogs.clear();
         let (source, target) = (app.panels[0].place.clone(), app.panels[1].place.clone());
@@ -65,15 +45,7 @@ const STEPS: [(&str, Setup); 23] = [
             app.engine.send(Command::Copy { source, target, names, ask: true });
         }
     }),
-    ("03-plan-done", |app, _| {
-        for dialog in std::mem::take(&mut app.dialogs) {
-            if let Dialog::Review(review) = dialog
-                && let Ok(Some(command)) = review.approve(&app.engine)
-            {
-                app.engine.send(command);
-            }
-        }
-    }),
+    ("03-plan-done", approve),
     ("04-compared", |app, ctx| {
         app.dialogs.clear();
         app.act(vec![Action::Do(Do::Compare), Action::Do(Do::Bookmark)], ctx);
@@ -138,7 +110,87 @@ const STEPS: [(&str, Setup); 23] = [
     }),
 ];
 
+fn open(app: &mut App, ctx: &Context) {
+    ctx.set_theme(ThemePreference::Dark);
+    app.view = View::Files;
+    let path = std::env::var_os("PLIKRET_DEMO").map(|d| local::from_native(&PathBuf::from(d))).unwrap_or_default();
+    let left = app.panels[0].open(Location { profile: None, path });
+    app.engine.send(left);
+    // Opened as by the user, so the panel starts in the directory of the profile.
+    let demo = app.profiles.iter().find(|p| p.environment == Environment::Test).map(|p| p.id);
+    app.act(vec![Action::Open(1, demo)], ctx);
+}
+
+fn trust(app: &mut App, _: &Context) {
+    // The demo server is generated for the pictures, so its key is trusted here.
+    for dialog in std::mem::take(&mut app.dialogs) {
+        if let Dialog::Trust { host, key, fingerprint, .. } = dialog {
+            let _ = app.engine.store.trust_host(&TrustedHost { host, key, fingerprint });
+        }
+    }
+    let right = app.panels[1].refresh();
+    app.engine.send(right);
+    app.reload();
+    if std::env::var_os("PLIKRET_DOCS").is_none() {
+        app.panels[0].command(Do::SelectAll, &mut Vec::new());
+    }
+}
+
+fn approve(app: &mut App, _: &Context) {
+    for dialog in std::mem::take(&mut app.dialogs) {
+        if let Dialog::Review(review) = dialog
+            && let Ok(Some(command)) = review.approve(&app.engine)
+        {
+            app.engine.send(command);
+        }
+    }
+}
+
+/// Views shown in the documentation. `docs/pictures.ps1` prepares their data.
+const DOCUMENTATION: &[(&str, Setup)] = &[
+    ("start", |app, ctx| {
+        if std::env::var("PLIKRET_DOCS").is_ok_and(|l| l == "en") {
+            i18n::set(Language::En);
+        }
+        open(app, ctx);
+    }),
+    ("trusted", trust),
+    ("plan", |app, _| {
+        app.dialogs.clear();
+        let (source, target) = (app.panels[0].place.clone(), app.panels[1].place.clone());
+        // The rest stays different, so the comparison has something to show.
+        let mut names = app.panels[0].all_names();
+        names.retain(|n| !["config", "package.json", "routes"].contains(&n.as_str()));
+        app.engine.send(Command::Copy { source, target, names, ask: true });
+    }),
+    ("done", approve),
+    ("window-dark", |app, ctx| {
+        app.dialogs.clear();
+        app.toasts.clear();
+        app.act(vec![Action::Do(Do::Compare)], ctx);
+        app.transfers.tab = Tab::Finished;
+    }),
+    ("window-light", |_, ctx| ctx.set_theme(ThemePreference::Light)),
+    ("shell", |app, ctx| {
+        ctx.set_theme(ThemePreference::Dark);
+        app.act(vec![Action::Do(Do::Shell)], ctx);
+    }),
+    ("terminal", |app, _| {
+        std::thread::sleep(PAUSE);
+        // The prompt of the test server contains the name of this computer.
+        app.terminals.type_text("PS1='\\[\\e[32m\\]deploy@shop\\[\\e[0m\\]:\\w\\$ '; clear; history -c\r");
+        std::thread::sleep(PAUSE);
+        app.terminals.type_text("ls -go --color=always --time-style=long-iso\r");
+    }),
+    ("network", |app, _| {
+        app.terminals = Terminals::default();
+        app.view = View::Settings;
+        app.settings.network.show_example();
+    }),
+];
+
 pub struct Script {
+    steps: &'static [(&'static str, Setup)],
     out: PathBuf,
     index: usize,
     frames: u32,
@@ -149,7 +201,8 @@ impl Script {
     pub fn from_arguments() -> Option<Self> {
         let mut arguments = std::env::args_os().skip_while(|a| a != "--screenshots");
         let out = PathBuf::from(arguments.nth(1)?);
-        Some(Self { out, index: 0, frames: 0, waiting: Arc::default() })
+        let steps = if std::env::var_os("PLIKRET_DOCS").is_some() { DOCUMENTATION } else { STEPS };
+        Some(Self { steps, out, index: 0, frames: 0, waiting: Arc::default() })
     }
 }
 
@@ -158,7 +211,7 @@ pub fn step(app: &mut App, ctx: &Context) {
     let Some(mut script) = app.script.take() else { return };
     ctx.request_repaint();
     if !script.waiting.load(Ordering::Acquire) {
-        let Some((name, setup)) = STEPS.get(script.index) else {
+        let Some((name, setup)) = script.steps.get(script.index) else {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         };

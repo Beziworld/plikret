@@ -6,8 +6,11 @@
 - [Connections](#connections)
 - [Copying files](#copying-files)
 - [Synchronisation and projects](#synchronisation-and-projects)
+- [Working on server files](#working-on-server-files)
 - [Editing files](#editing-files)
 - [SSH terminal](#ssh-terminal)
+- [The same servers on another computer](#the-same-servers-on-another-computer)
+- [Site copies and tasks](#site-copies-and-tasks)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Program data](#program-data)
 - [Background work and updates](#background-work-and-updates)
@@ -35,7 +38,9 @@ Mark a profile as DEV, TEST or PROD. For PROD, the program asks you to retype th
 
 ### FTP mode
 
-In passive mode Plikret makes the connection, which works behind a router. In active mode the server connects to your computer, so the firewall must allow it. Set the mode globally or per profile. Through a proxy the mode is always passive. An external IP address and a port range for active mode cannot be set.
+In passive mode Plikret makes the connection, which works behind a router. In active mode the server connects to your computer, so the firewall must allow it. Set the mode globally or per profile. Through a proxy the mode is always passive.
+
+For active mode you can set the external IP address and the port range that your router and firewall let through.
 
 ### Proxy
 
@@ -72,6 +77,12 @@ A rule other than "Ask" works without further questions. PROD servers always nee
 
 The default is **binary**, and files arrive unchanged. In **ASCII** mode line endings may change, so the checksum cannot be verified. **Automatic** mode decides by the extension. Deployments and edited files are always binary.
 
+### Lost connection and the queue
+
+When the network disappears, a transfer waits for it and continues from where it stopped. Set the number of attempts, the delay and the waiting time in the settings. In S3 a large file returns to the last confirmed part.
+
+The total speed limit can be different in chosen hours. Drag waiting transfers to change their order. After the queue ends, Plikret can show a notification or put the computer to sleep or shut it down, with a minute to cancel.
+
 ## Synchronisation and projects
 
 `F9` compares the open folders and `F8` synchronises them with their subfolders.
@@ -89,8 +100,43 @@ A **project** links a local folder with targets, for example `test` and `live`, 
 | Laravel | `storage`, `public/storage`, `auth.json` |
 | WordPress | `wp-config.php`, `wp-content/uploads` |
 | PrestaShop | `app/config/parameters.php`, `img`, `upload`, `download` |
+| Symfony | `config/secrets/prod/prod.decrypt.private.php`, `public/uploads`, `var/log` |
+| Next.js | `public/uploads` |
+| Static site | `.well-known` |
 
 You can find each deployment in the **History** and restore the files from before it.
+
+### Commands, releases and a site check
+
+You find these settings at each target of a project. Commands and releases work on SSH servers, the site check with every protocol.
+
+- **Commands** before and after the upload, for example `php artisan migrate --force`. The plan shows them and you approve them together with it. The history records them, so do not put passwords in them.
+- **Releases**: each deployment goes to a new folder in `releases`, and the `current` link switches only after all files have been sent. The web server must point at `current`. **Previous release** switches it back. A release interrupted during the upload cannot be chosen, and the next successful deployment removes it.
+- **Site check**: an address, a response code and a text. When the site does not answer correctly, Plikret reports an error and offers to restore the files.
+
+A plan can cover only the files changed between two Git commits. The file icon in the plan window shows the differences in the contents.
+
+**Restoring brings back files. It does not undo changes in a database or other effects of commands.**
+
+**Save the description to a file** creates `plikret.json` in the project folder: targets and rules without passwords. You can keep it in the repository, and somebody else can load the project from it.
+
+## Working on server files
+
+These functions are in the **Tools** menu and in the right-click menu.
+
+| Function | Where it works |
+|:--|:--|
+| Search by name, size and date | everywhere |
+| Search for text inside files | SSH and this computer |
+| Permissions of a whole tree, separately for files and folders | SFTP, and FTP if the server allows it |
+| Packing and unpacking on the server | SSH |
+| Folder sizes | everywhere; free space only when the server reports it |
+| Preview of pictures and text | everywhere |
+| Renaming many files with a preview | everywhere, with the limits of S3 |
+| Temporary link to a file | S3, 7 days at most |
+| Tunnel, for example to a database | SSH |
+
+An archive is always unpacked to a new folder, so it replaces nothing. Only programs on this computer can use a tunnel.
 
 ## Editing files
 
@@ -101,6 +147,48 @@ You can find each deployment in the **History** and restore the files from befor
 ``Ctrl+` `` opens a shell in the folder from the panel and, inside the terminal, returns to the files. It works for SFTP profiles. `Ctrl+Shift+C` copies the selected text.
 
 Commands typed in the terminal run on the server at once, without a plan or a backup.
+
+Keep the commands you use often in **Saved commands**. The chosen one goes to the terminal, but only Enter runs it.
+
+## The same servers on another computer
+
+A copy of the site manager is one encrypted file: profiles with folders, passwords, projects, favourites and trusted server keys. SSH key files and program settings can be added.
+
+1. On the first computer open **Settings → Server backup and sync**, choose a folder of Google Drive, OneDrive, Dropbox or Syncthing, or a network drive, and set the password of the copy.
+2. On the second computer wait until the cloud program downloads the file, choose the same folder and type the same password.
+3. Check the list of changes and approve it.
+
+Later changes are exchanged automatically. When the same server was changed on two computers, you choose the version. Local folders and key paths are set on each computer separately.
+
+When you choose only some folders, the other servers do not leave the computer. Changing or removing them stays on it as well.
+
+Plikret does not sign in to the cloud. Without synchronisation you can save a copy to a file and load it elsewhere. Before each load the current state goes to a local copy, from which you can restore it.
+
+**The password of the copy cannot be recovered.** Keep it somewhere outside this computer.
+
+## Site copies and tasks
+
+A task in the **Tasks** view runs at a chosen time on chosen days:
+
+| Kind | What it does |
+|:--|:--|
+| Encrypted copies with versions | copies a folder from a server and databases to this computer; reads only the files changed since the previous copy |
+| Plain copying | copies files to this computer or to another server |
+
+A dump of a MySQL or PostgreSQL database needs SSH and the program `mysqldump` or `pg_dump` on the server. Plikret must be running, also in the background, and the vault must be open. A task whose time has passed runs after the program starts.
+
+A task deletes nothing and never changes a PROD server without a person. Such a plan waits up to 7 days in the **Consents** view. The next run or a change of the task withdraws it. A file that is back in the source is not deleted by an old plan.
+
+The number of kept versions applies to one task and one source folder. After you rename the task or change its source, the earlier versions stay until you delete them.
+
+### Restoring a site
+
+1. Choose **Copies** in the task. **Check** reads the whole copy without writing files and lists damaged ones. The next run of the task saves them again if they are still on the server.
+2. Restore a version to a new folder. Files are in `files` and databases in `databases`. The program leaves out and lists damaged files and restores the rest.
+3. Upload the contents of `files` to the server.
+4. Upload the `.sql` file outside the folder of the site and load it in the terminal: `mysql -u USER -p DATABASE < file.sql` or `psql -U USER DATABASE < file.sql`. Then delete it from the server.
+
+Without the password of the copy nobody can read it, including you.
 
 ## Keyboard shortcuts
 

@@ -15,6 +15,15 @@ Fixes are released for the newest version only.
 
 A vault opened only with the Windows account cannot be read on another computer. Any program running on the same Windows account can ask Windows to open it, so a master password without the account gives stronger protection.
 
+## Backup, sync and site copies
+
+- Each of them is encrypted with XChaCha20-Poly1305 under its own password (Argon2id). A lost password cannot be recovered.
+- The site manager backup contains the passwords of servers. Whoever has the file and its password has access to the servers.
+- Plikret does not sign in to a cloud. The provider of the shared folder sees file sizes and times, not the contents.
+- A server key that differs from the one trusted on this computer is never replaced by a backup or by sync.
+- Access of agents is not copied to other computers.
+- SSH key files are exchanged only when the user asks for it. A received key is written unencrypted to `keys` in the data folder, like any other key file.
+
 ## Servers
 
 - An unknown SSH key, or a certificate that Windows does not trust, stops the connection until the user accepts its fingerprint. No password is sent before that.
@@ -26,7 +35,7 @@ A vault opened only with the Windows account cannot be read on another computer.
 
 Uploading, copying, deploying, restoring, returning an edited file and deleting go through a plan: preconditions, a backup of replaced and deleted files, consent and an entry in the journal. Sending only new files outside PROD needs no consent, and a rule for existing files chosen in the settings counts as consent outside PROD.
 
-Renaming, changing permissions and creating a directory work at once and are recorded in the journal. Resuming a file adds to its end and makes no backup. The SSH terminal is outside this mechanism: commands typed there run on the server directly. Read-only profiles do not open a terminal.
+Renaming, changing permissions and creating a directory work at once and are recorded in the journal. Resuming a file adds to its end and makes no backup. Commands of a deployment are listed in its plan, need the same consent and are recorded, but their effects cannot be undone by restoring files. The SSH terminal is outside this mechanism: commands typed there run on the server directly. Read-only profiles do not open a terminal.
 
 ## Agents
 

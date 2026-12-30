@@ -1,0 +1,15 @@
+The same servers on every computer, deployments with commands, and site copies.
+
+New:
+- An encrypted backup of the site manager and sync through a folder of Google Drive, OneDrive or Dropbox, or a network drive.
+- Transfers wait for the network to return, and large files in S3 resume from the last part. The speed limit can depend on the hour.
+- Deployments: SSH commands, a separate folder for each release, a site check, files changed between Git commits.
+- Search in subfolders, permissions of a whole tree, archives on the server, preview, renaming many files, SSH tunnels, S3 links.
+- Tasks at a chosen time and encrypted site copies with a MySQL or PostgreSQL database.
+- Templates for Symfony, Next.js and a static site.
+
+Good to know:
+- A backup cannot be read without its password. Keep it outside the computer.
+- Undoing a deployment restores files, but not the database.
+- Tasks run while the program is running and the vault is open.
+- Data from version 0.1 open unchanged.

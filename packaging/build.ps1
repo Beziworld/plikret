@@ -7,6 +7,11 @@ Everything lands in dist. The package is also the portable version of the progra
 it can be unpacked anywhere and changes nothing in Windows.
 
 The key comes from the variable PLIKRET_SIGNING_KEY or from the file given in -Key.
+
+Windows shows the publisher when the files have an Authenticode signature. It is made when
+PLIKRET_CERTIFICATE contains the SHA-1 thumbprint of a code signing certificate available in the
+store of the current user, which includes certificates on hardware keys and in cloud services with
+a Windows driver. PLIKRET_TIMESTAMP changes the timestamp server.
 #>
 param(
     [string]$Key = "$PSScriptRoot\..\.signing\update-key.txt",
@@ -34,12 +39,28 @@ Copy-Item "$built\plikret-app.exe", "$built\plikret.exe" $stage
 Copy-Item LICENSE "$stage\LICENSE.txt"
 & "$built\plikret-release.exe" licences "$stage\THIRD-PARTY.txt" --extra crates/app/assets/inter-LICENSE.txt --extra crates/app/assets/lucide-LICENSE.txt
 
+$installer = @('/Q', "/DVersion=$version", "/O$Dist", "/DStage=$stage")
+if ($env:PLIKRET_CERTIFICATE) {
+    if ($env:PLIKRET_CERTIFICATE -notmatch '^[0-9A-Fa-f]{40}$') { throw 'PLIKRET_CERTIFICATE must be a SHA-1 thumbprint' }
+    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1 -ExpandProperty FullName
+    if (-not $signtool) { throw 'signtool.exe from the Windows SDK is required to sign the files' }
+    $server = if ($env:PLIKRET_TIMESTAMP) { $env:PLIKRET_TIMESTAMP } else { 'http://timestamp.digicert.com' }
+    $signature = @('sign', '/sha1', $env:PLIKRET_CERTIFICATE, '/fd', 'sha256', '/tr', $server, '/td', 'sha256', '/d', 'Plikret')
+    # The files are signed before packing, so the checksums of the release describe the signed ones.
+    & $signtool @signature "$stage\plikret-app.exe" "$stage\plikret.exe"
+    $installer += @('/DSigned', "/Sauthenticode=`$q$signtool`$q $($signature -join ' ') `$f")
+}
+else {
+    Write-Warning 'There is no certificate, so SmartScreen may warn about the files.'
+}
+
 $package = "Plikret-$version-windows-x86_64.zip"
 & "$built\plikret-release.exe" pack "$Dist\$package" (Get-ChildItem $stage -File).FullName
 
 $compiler = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $compiler) { throw 'Inno Setup 6 is required: https://jrsoftware.org/isdl.php' }
-& $compiler /Q "/DVersion=$version" "/O$Dist" "/DStage=$stage" packaging\plikret.iss
+& $compiler @installer packaging\plikret.iss
 
 if ($env:PLIKRET_SIGNING_KEY -or (Test-Path $Key)) {
     $sign = @('sign', '--version', $version, '--dir', $Dist, '--package', "windows-x86_64=$package")

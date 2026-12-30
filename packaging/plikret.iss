@@ -36,6 +36,10 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
+#ifdef Signed
+; The command comes from packaging/build.ps1 and signs the installer and the uninstaller.
+SignTool=authenticode
+#endif
 OutputDir=..\dist
 OutputBaseFilename=Plikret-{#Version}-setup
 SetupIconFile=..\crates\app\assets\plikret.ico

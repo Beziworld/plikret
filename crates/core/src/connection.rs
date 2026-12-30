@@ -1,5 +1,7 @@
 //! Way in which connections reach servers.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -8,6 +10,46 @@ use crate::{Error, Result};
 pub const PROXY: &str = "proxy";
 pub const FTP_PROXY: &str = "ftp-proxy";
 pub const FTP_ACTIVE: &str = "ftp-active";
+pub const FTP_REACH: &str = "ftp-active-reach";
+
+/// Way in which servers reach this computer in the active mode of FTP.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reach {
+    /// Address announced to servers, used behind address translation.
+    pub address: Option<IpAddr>,
+    /// First and last port opened for data connections.
+    pub ports: Option<(u16, u16)>,
+}
+
+impl Reach {
+    pub fn is_default(&self) -> bool {
+        self.address.is_none() && self.ports.is_none()
+    }
+
+    /// Reads values typed by the user. Empty ones mean the usual behaviour.
+    pub fn parse(address: &str, ports: &str) -> Result<Self> {
+        let (address, ports) = (address.trim(), ports.trim());
+        let address = match address {
+            "" => None,
+            text => Some(text.parse().map_err(|_| Error::invalid(msg!("proxy.bad_address", text)))?),
+        };
+        let wrong = || Error::invalid(msg!("proxy.bad_ports", text = ports));
+        let ports = if ports.is_empty() {
+            None
+        } else {
+            let (first, last) = ports.split_once('-').unwrap_or((ports, ports));
+            let number = |t: &str| t.trim().parse::<u16>().ok().filter(|p| *p >= 1024).ok_or_else(wrong);
+            let range = (number(first)?, number(last)?);
+            Some(range).filter(|r| r.0 <= r.1).ok_or_else(wrong)?.into()
+        };
+        Ok(Self { address, ports })
+    }
+
+    pub fn ports_text(&self) -> String {
+        self.ports.map_or_else(String::new, |(first, last)| format!("{first}-{last}"))
+    }
+}
 
 /// Side that opens data connections of FTP.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,6 +8,7 @@ use crate::connection::FtpMode;
 use crate::i18n::Message;
 use crate::plan::{ActionKind, Revision};
 use crate::rules::RuleSet;
+use crate::steps::{Outcome, Steps, Switch};
 use crate::{Error, Result};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -266,6 +267,8 @@ pub struct Target {
     pub root: String,
     #[serde(default)]
     pub rules: RuleSet,
+    #[serde(default, skip_serializing_if = "Steps::is_empty")]
+    pub steps: Steps,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +440,9 @@ pub struct Transfer {
     pub state: TransferState,
     pub offset: u64,
     pub part: Option<String>,
+    /// Upload of parts that the storage keeps after a broken connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<String>,
     pub attempts: u32,
     pub verification: Verification,
     pub verify_content: bool,
@@ -470,6 +476,7 @@ impl Transfer {
             state: TransferState::Queued,
             offset: 0,
             part: None,
+            upload: None,
             attempts: 0,
             verification: Verification::None,
             verify_content: false,
@@ -516,6 +523,11 @@ pub struct Deployment {
     pub code: i32,
     pub error: Option<Message>,
     pub items: Vec<Item>,
+    /// Commands, changes of releases and the check of the site.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Switch>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,10 +543,12 @@ pub enum Operation {
     Rename,
     MakeDir,
     SetMode,
+    /// Command started on the server.
+    Command,
 }
 
 impl Operation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Upload,
         Self::Download,
         Self::Between,
@@ -543,6 +557,7 @@ impl Operation {
         Self::Rename,
         Self::MakeDir,
         Self::SetMode,
+        Self::Command,
     ];
 
     pub fn label(self) -> String {
@@ -555,6 +570,7 @@ impl Operation {
             Self::Rename => t!("operation.rename"),
             Self::MakeDir => t!("operation.make_dir"),
             Self::SetMode => t!("operation.set_mode"),
+            Self::Command => t!("operation.command"),
         }
     }
 }

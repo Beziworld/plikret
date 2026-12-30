@@ -101,8 +101,13 @@ impl Document {
 }
 
 /// Names from a server must not control a terminal or the layout of a window.
+/// Characters that hide or reorder text could disguise a command.
 pub fn printable(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect()
+    let hides = |c: char| {
+        matches!(c, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    };
+    text.chars().map(|c| if c.is_control() || hides(c) { '\u{FFFD}' } else { c }).collect()
 }
 
 pub fn size(bytes: u64) -> String {
@@ -114,6 +119,23 @@ pub fn size(bytes: u64) -> String {
         value /= 1024.0;
     }
     format!("{value:.1} TiB")
+}
+
+/// Reads a size such as `500`, `1.5 MB` or `2G`; units are multiples of 1024.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim().replace(',', ".");
+    let end = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let (number, unit) = text.split_at(end);
+    let power = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 1,
+        "m" | "mb" | "mib" => 2,
+        "g" | "gb" | "gib" => 3,
+        "t" | "tb" | "tib" => 4,
+        _ => return None,
+    };
+    let bytes = number.parse::<f64>().ok()? * 1024_f64.powi(power);
+    (bytes < 9e18).then_some(bytes as u64)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,5 +216,15 @@ mod tests {
         assert_eq!(rows[1].left.as_ref().unwrap().1, "b");
         assert_eq!(rows[2], DiffRow { left: None, right: Some((3, "Y".into())), changed: true });
         assert!(!rows[3].changed);
+    }
+
+    #[test]
+    fn sizes_are_read_with_units() {
+        assert_eq!(parse_size(" 500 "), Some(500));
+        assert_eq!(parse_size("1,5 MB"), Some(1_572_864));
+        assert_eq!(parse_size("2G"), Some(2 << 30));
+        for bad in ["", "MB", "-1", "1 x", "1.2.3", "99999999999 TB"] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
     }
 }

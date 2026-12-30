@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::i18n::Message;
 use crate::model::{Entry, EntryKind, Location, Signature};
 use crate::rules::{Rule, RuleSet};
+use crate::steps::{Stage, Steps, Switch};
 use crate::{Error, Result};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -187,6 +188,11 @@ pub struct Plan {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub actions: Vec<Action>,
+    #[serde(default, skip_serializing_if = "Steps::is_empty")]
+    pub steps: Steps,
+    /// The files belong to a release that has yet to serve the site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Switch>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -197,11 +203,13 @@ pub struct Options {
     /// Upper limits for deletions; zero disables them.
     pub max_deletes: usize,
     pub max_delete_percent: usize,
+    /// Only chosen files are compared, so their share says nothing.
+    pub chosen: bool,
 }
 
 impl Options {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, tolerance: 2, max_deletes: 0, max_delete_percent: 5 }
+        Self { mode, tolerance: 2, max_deletes: 0, max_delete_percent: 5, chosen: false }
     }
 }
 
@@ -346,10 +354,11 @@ fn check_deletions(source: &Inventory, target: &Inventory, actions: &[Action], o
     if !source.is_complete() || !target.is_complete() {
         return Err(Error::Protected(msg!("plan.incomplete")));
     }
-    if files(source) == 0 {
+    if files(source) == 0 && !options.chosen {
         return Err(Error::Protected(msg!("plan.empty_source")));
     }
-    let limit = options.max_deletes.min(files(target) * options.max_delete_percent / 100);
+    let share = if options.chosen { usize::MAX } else { files(target) * options.max_delete_percent / 100 };
+    let limit = options.max_deletes.min(share);
     if deletes > limit {
         return Err(Error::Protected(msg!("plan.too_many_deletes", count = deletes, limit)));
     }
@@ -357,6 +366,29 @@ fn check_deletions(source: &Inventory, target: &Inventory, actions: &[Action], o
 }
 
 impl Plan {
+    /// Everything the plan does besides changing files, as labels and texts
+    /// shown to the person who approves it.
+    pub fn other_work(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        if let Some(Revision::Commit(id)) = &self.revision {
+            rows.push((t!("git.commit"), id.clone()));
+        }
+        if let Some(s) = &self.release {
+            rows.push((Stage::Release.label(), s.directory()));
+            if let Some(r) = self.steps.releases.as_ref().filter(|_| !s.back) {
+                rows.push((t!("steps.keep"), r.keep.to_string()));
+                rows.extend(r.shared.iter().map(|path| (t!("steps.shared"), path.clone())));
+            }
+        }
+        rows.extend(self.steps.commands().map(|(stage, command)| (stage.label(), command.to_owned())));
+        if let Some(c) = &self.steps.check {
+            rows.push((Stage::Check.label(), c.url.clone()));
+            rows.extend(c.status.map(|s| (t!("steps.status"), s.to_string())));
+            rows.extend(Some(&c.contains).filter(|t| !t.is_empty()).map(|t| (t!("steps.contains"), t.clone())));
+        }
+        rows
+    }
+
     pub fn new(
         target_label: String,
         mode: Mode,
@@ -380,7 +412,14 @@ impl Plan {
             created_at,
             expires_at: created_at + Duration::minutes(VALIDITY_MINUTES),
             actions,
+            steps: Steps::default(),
+            release: None,
         }
+    }
+
+    /// Whether executing the plan has any effect.
+    pub fn changes_something(&self) -> bool {
+        self.actions.iter().any(|a| a.kind.changes_something()) || self.release.as_ref().is_some_and(|r| r.back)
     }
 
     pub fn summary(&self) -> Summary {

@@ -1,0 +1,97 @@
+{
+  "format": "plikret-profiles",
+  "version": 1,
+  "profiles": [
+    {
+      "id": "62871797-8860-4dae-bce4-4b4e4a6c424b",
+      "name": "Behind",
+      "folder": "",
+      "protocol": "sftp",
+      "host": "10.0.0.5",
+      "port": 22,
+      "user": "deploy",
+      "auth": {
+        "kind": "agent"
+      },
+      "environment": "private",
+      "read_only": true,
+      "remote_root": "",
+      "local_root": "",
+      "tags": [],
+      "favorite": false,
+      "encoding": null,
+      "max_connections": null,
+      "jump": "deae36a7-3827-44ae-aceb-1b8a9544784a",
+      "limit_kib": 0,
+      "ftp_mode": "default",
+      "bypass_proxy": false,
+      "s3": {
+        "region": "us-east-1",
+        "bucket": "",
+        "path_style": false
+      },
+      "notes": ""
+    },
+    {
+      "id": "503ba5ed-406d-4f01-87b2-acc27352ba1a",
+      "name": "Files",
+      "folder": "",
+      "protocol": "ftps",
+      "host": "files.example",
+      "port": 21,
+      "user": "web",
+      "auth": {
+        "kind": "ask"
+      },
+      "environment": "dev",
+      "read_only": false,
+      "remote_root": "",
+      "local_root": "",
+      "tags": [],
+      "favorite": false,
+      "encoding": null,
+      "max_connections": null,
+      "jump": null,
+      "limit_kib": 500,
+      "ftp_mode": "active",
+      "bypass_proxy": false,
+      "s3": {
+        "region": "us-east-1",
+        "bucket": "",
+        "path_style": false
+      },
+      "notes": ""
+    },
+    {
+      "id": "deae36a7-3827-44ae-aceb-1b8a9544784a",
+      "name": "Shop",
+      "folder": "Acme",
+      "protocol": "sftp",
+      "host": "shop.example",
+      "port": 22,
+      "user": "deploy",
+      "auth": {
+        "kind": "key",
+        "path": "C:\\keys\\id"
+      },
+      "environment": "test",
+      "read_only": false,
+      "remote_root": "/srv/www",
+      "local_root": "",
+      "tags": [],
+      "favorite": false,
+      "encoding": null,
+      "max_connections": null,
+      "jump": null,
+      "limit_kib": 0,
+      "ftp_mode": "default",
+      "bypass_proxy": false,
+      "s3": {
+        "region": "us-east-1",
+        "bucket": "",
+        "path_style": false
+      },
+      "notes": ""
+    }
+  ]
+}

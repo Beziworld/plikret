@@ -1,4 +1,4 @@
-//! Default rules for common PHP projects.
+//! Default rules for common kinds of projects.
 
 use std::path::Path;
 
@@ -72,6 +72,37 @@ pub const TEMPLATES: &[Template] = &[
         ],
         exclude: &[("var/cache", "rule.cache"), ("var/logs", "rule.logs"), ("cache", "rule.old_cache")],
     },
+    Template {
+        id: "symfony",
+        name: "Symfony",
+        hint: "template.symfony_hint",
+        protect: &[
+            ("config/secrets/prod/prod.decrypt.private.php", "rule.key"),
+            ("public/uploads", "rule.uploads"),
+            ("var/log", "rule.logs"),
+            ("var/sessions", "rule.sessions"),
+        ],
+        exclude: &[("var/cache", "rule.cache"), ("tests", "rule.tests"), ("var/*.db", "rule.database")],
+    },
+    Template {
+        id: "nextjs",
+        name: "Next.js",
+        hint: "template.nextjs_hint",
+        protect: &[("public/uploads", "rule.uploads")],
+        exclude: &[
+            (".next/cache", "rule.cache"),
+            (".next/dev", "rule.build"),
+            ("coverage", "rule.tests"),
+            ("**/*.tsbuildinfo", "rule.build"),
+        ],
+    },
+    Template {
+        id: "static",
+        name: "template.static",
+        hint: "template.static_hint",
+        protect: &[(".well-known", "rule.well_known")],
+        exclude: &[(".github", "rule.git"), (".gitignore", "rule.git"), ("**/*.map", "rule.build")],
+    },
     Template { id: "custom", name: "template.custom", hint: "template.custom_hint", protect: &[], exclude: &[] },
 ];
 
@@ -106,6 +137,12 @@ pub fn detect(root: &Path) -> Option<&'static Template> {
         "wordpress"
     } else if has("classes/PrestaShopAutoload.php") || has("config/defines.inc.php") {
         "prestashop"
+    } else if has("bin/console") && has("config/bundles.php") {
+        "symfony"
+    } else if ["next.config.js", "next.config.mjs", "next.config.ts"].into_iter().any(has) {
+        "nextjs"
+    } else if has("index.html") && !has("package.json") && !has("composer.json") {
+        "static"
     } else {
         return None;
     };
@@ -125,6 +162,10 @@ mod tests {
             ("wordpress", "wp-content/uploads/2026/a.jpg"),
             ("prestashop", "app/config/parameters.php"),
             ("prestashop", "img/p/1/1.jpg"),
+            ("symfony", ".env.local"),
+            ("symfony", "config/secrets/prod/prod.decrypt.private.php"),
+            ("nextjs", ".env.production"),
+            ("static", ".well-known/acme-challenge/x"),
         ];
         for (id, path) in cases {
             let rules = Template::by_id(id).unwrap().rules().compile().unwrap();
@@ -136,6 +177,25 @@ mod tests {
             assert!(
                 rules.protected("vendor/autoload.php").is_none() && rules.excluded("vendor/autoload.php").is_none()
             );
+        }
+    }
+
+    #[test]
+    fn projects_are_recognised_by_their_files() {
+        let cases: [(&str, &[&str]); 4] = [
+            ("symfony", &["bin/console", "config/bundles.php"]),
+            ("nextjs", &["next.config.ts", "package.json"]),
+            ("static", &["index.html"]),
+            ("laravel", &["artisan", "bootstrap/app.php", "bin/console", "config/bundles.php"]),
+        ];
+        for (id, files) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            for file in files {
+                let path = dir.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "").unwrap();
+            }
+            assert_eq!(detect(dir.path()).map(|t| t.id), Some(id));
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use eframe::egui::{ScrollArea, ThemePreference, Ui};
+use egui::{ScrollArea, ThemePreference, Ui};
 use plikret_core::i18n::{self, LANGUAGE, Language};
 use plikret_core::location::install_dir;
 use plikret_core::store::TrustedHost;
@@ -15,8 +15,10 @@ use zeroize::Zeroizing;
 
 use crate::Action;
 use crate::commands::Do;
-use crate::dialogs::{Confirmed, Dialog};
+use crate::dialogs::{self, Confirmed, Dialog};
+use crate::editing::Editing;
 use crate::engine::{Engine, LIMIT, PARALLEL, VERIFY};
+use crate::network::Network;
 use crate::theme::mono;
 use crate::updates::Updates;
 use crate::widgets::{Kind, Tone, button, button_if, card, choice, field, hint, notice, switch, title};
@@ -38,6 +40,7 @@ pub struct Settings {
     pub background: bool,
     autostart: bool,
     pub updates: Updates,
+    pub network: Network,
     password: Zeroizing<String>,
     repeated: Zeroizing<String>,
     pub hosts: Vec<TrustedHost>,
@@ -58,6 +61,7 @@ impl Settings {
             // Another program may forbid reading the entry, which must not stop the window.
             autostart: system::starts_with_system(&install_dir()?.join(PROGRAM)).unwrap_or(false),
             updates: Updates::load(engine)?,
+            network: Network::load(engine)?,
             password: Zeroizing::default(),
             repeated: Zeroizing::default(),
             hosts: store.trusted_hosts()?,
@@ -81,9 +85,16 @@ impl Settings {
         (self.idle > 0).then(|| Duration::from_secs(self.idle * 60))
     }
 
-    pub fn show(&mut self, ui: &mut Ui, engine: &Engine, actions: &mut Vec<Action>) {
+    pub fn show(&mut self, ui: &mut Ui, editing: &mut Editing, engine: &Engine, actions: &mut Vec<Action>) {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             card(ui, |ui| self.general(ui, engine, actions));
+            #[cfg(feature = "screenshots")]
+            if self.network.is_example() {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
+            card(ui, |ui| self.network.copying(ui, engine, actions));
+            card(ui, |ui| self.network.connections(ui, engine, actions));
+            card(ui, |ui| editor(ui, editing, engine, actions));
             card(ui, |ui| self.background(ui, engine, actions));
             card(ui, |ui| self.updates.show(ui, engine, actions));
             card(ui, |ui| self.vault(ui, engine, actions));
@@ -211,6 +222,17 @@ impl Settings {
                 }
             });
         }
+    }
+}
+
+fn editor(ui: &mut Ui, editing: &mut Editing, engine: &Engine, actions: &mut Vec<Action>) {
+    title(ui, &t!("app.editor"));
+    let mut changed = dialogs::editor(ui, &mut editing.editor);
+    changed |= choice(ui, &t!("app.editor_after"), &mut editing.automatic, &dialogs::after_saving());
+    hint(ui, &t!("app.editor_after_hint"));
+    changed |= switch(ui, &mut editing.double_click, &t!("app.editor_double_click")).changed();
+    if changed {
+        actions.push(Action::check(editing.save(engine)));
     }
 }
 

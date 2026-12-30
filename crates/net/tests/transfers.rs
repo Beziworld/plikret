@@ -67,7 +67,8 @@ async fn upload_replaces_only_what_was_seen() {
 async fn upload_survives_a_restart_of_the_server() {
     let (mut server, lab) = (SshServer::start(), Lab::new());
     let mut profile = server.profile();
-    profile.limit_kib = 20_000;
+    // Slow enough to be interrupted even when ending the processes takes seconds.
+    profile.limit_kib = 2_000;
     lab.add(&profile, None).await;
     let data = content(30_000_000);
     let target = remote(&profile, &format!("{}/duży", server.root()));
@@ -75,9 +76,12 @@ async fn upload_survives_a_restart_of_the_server() {
     let t = Transfer { verify_content: true, ..t };
     let job = t.job;
     lab.queue.add(vec![t]).unwrap();
-    while lab.queue.snapshot()[0].offset < 8_000_000 {
+    while lab.queue.snapshot()[0].offset < 2_000_000 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // The limit is read again with the next connection.
+    profile.limit_kib = 0;
+    lab.hub.store.save_profile(&profile).unwrap();
     server.restart_connections();
     let t = lab.queue.wait(job).await.pop().unwrap();
     assert_eq!((t.state, t.verification), (TransferState::Done, Verification::Checksum), "{:?}", t.error);

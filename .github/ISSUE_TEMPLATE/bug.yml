@@ -1,0 +1,40 @@
+name: Błąd / Bug
+description: Coś nie działa tak, jak powinno. / Something does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Usuń adresy serwerów, loginy i hasła, także ze zrzutów ekranu.
+        Remove server addresses, user names and passwords, also from screenshots.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Co się stało? / What happened?
+      description: Kroki, oczekiwany wynik i treść komunikatu. / Steps, the expected result and the message shown.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Wersja Plikreta / Plikret version
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Wersja Windows / Windows version
+      placeholder: Windows 11 25H2
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: Protokół / Protocol
+      options: [SFTP, FTPS, FTP, WebDAV, S3, Nie dotyczy / Not applicable]
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Program serwera / Server software
+      placeholder: OpenSSH, ProFTPD, vsftpd, Nextcloud, MinIO

@@ -10,24 +10,28 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use eframe::egui;
 use plikret_core::location::DataDir;
+use plikret_core::manner::Manner;
 use plikret_core::model::{Deployment, Entry, Location, Profile, TransferState};
 use plikret_core::plan::{ActionKind, Mode, Options, Plan};
 use plikret_core::rules::RuleSet;
 use plikret_core::store::Store;
 use plikret_core::vault::Vault;
-use plikret_core::{Error, Result, t};
+use plikret_core::{Error, Result, msg, t};
 use plikret_net::backend::{Operator, Question};
-use plikret_net::deploy::{self, Pair, Run};
+use plikret_net::deploy::{self, Decisions, Pair, Run};
+use plikret_net::drafts::{self, Draft};
 use plikret_net::hub::{Access, Hub};
 use plikret_net::queue::{DEFAULT_PARALLEL, Queue};
+use plikret_net::shell::Shell;
 use plikret_net::{Backend, ops};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+use crate::terminal;
 
 /// Origin recorded in plans prepared by the window.
 pub const ORIGIN: &str = "app";
@@ -46,8 +50,7 @@ pub type Side = usize;
 #[derive(Clone)]
 pub enum Command {
     List {
-        side: Side,
-        /// Increases with every request, so late answers can be ignored.
+        /// Identifies the request, so late answers can be ignored.
         number: u64,
         /// An empty path means the initial directory.
         place: Location,
@@ -105,6 +108,24 @@ pub enum Command {
         mode: u32,
     },
     Test(Uuid),
+    /// Downloads a file for an external editor.
+    Edit {
+        place: Location,
+        name: String,
+        previous: Option<Box<Draft>>,
+    },
+    /// Prepares the plan of sending an edited file.
+    Publish {
+        draft: Box<Draft>,
+    },
+    /// Downloads the current version of an edited file for a comparison.
+    Theirs {
+        draft: Box<Draft>,
+    },
+    /// Opens a terminal on a server and enters the directory.
+    Shell {
+        place: Location,
+    },
 }
 
 /// Work that follows a successful plan.
@@ -114,21 +135,31 @@ pub enum After {
     Nothing,
     /// Removes the directories that remained after deleting files.
     Clear { root: Location, names: Vec<String> },
+    /// Notes that the server has the edited content with this digest.
+    Sent { draft: Box<Draft>, sha256: String },
 }
 
 pub enum Event {
     Listed {
-        side: Side,
         number: u64,
         path: String,
         entries: Vec<Entry>,
     },
     Planned {
         plan: Plan,
+        /// What the settings say about existing files.
+        decisions: Decisions,
         after: After,
         ask: bool,
     },
-    Executed(Deployment),
+    Executed(Box<Deployment>, Option<Draft>),
+    /// A file is ready for the editor.
+    Fetched(Draft),
+    /// The edited file does not differ from the server.
+    Unchanged(Draft),
+    /// The version of the server is ready for a comparison.
+    Theirs(Uuid, PathBuf),
+    Shell(Location, Shell),
     /// A single operation succeeded in this directory.
     Changed(Location),
     Connected(String),
@@ -182,9 +213,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Threads for the network. Four are enough to encrypt more than a fast link
+/// can carry, and each further one only takes memory.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4))
+}
+
 impl Engine {
     pub fn start(data: DataDir, store: Arc<Store>, ctx: egui::Context) -> Result<(Self, Receiver<Event>)> {
-        let runtime = tokio::runtime::Builder::new_multi_thread().thread_stack_size(STACK).enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers())
+            .thread_stack_size(STACK)
+            .enable_all()
+            .build()?;
         let (events, inbox) = channel();
         let vault = Arc::new(Mutex::new(Vault::open(&data.vault())?));
         let operator = Window { events: events.clone(), ctx: ctx.clone() };
@@ -258,6 +299,7 @@ impl Engine {
             hub: self.hub.clone(),
             queue: self.queue.clone(),
             backups: self.data.backups(),
+            drafts: self.data.drafts(),
             operation: operation.clone(),
             ctx: self.ctx.clone(),
         };
@@ -292,6 +334,10 @@ impl Command {
             Self::Rename { to, .. } => to.clone(),
             Self::SetMode { .. } => t!("app.permissions"),
             Self::Test(_) => t!("app.op_test"),
+            Self::Edit { name, .. } => t!("app.op_download", name),
+            Self::Theirs { draft } => t!("app.op_download", name = draft.name),
+            Self::Shell { .. } => t!("app.shell"),
+            Self::Publish { draft } => t!("app.op_compare", path = draft.name),
         }
     }
 }
@@ -301,6 +347,7 @@ struct Worker {
     hub: Arc<Hub>,
     queue: Arc<Queue>,
     backups: PathBuf,
+    drafts: PathBuf,
     operation: Arc<Operation>,
     ctx: egui::Context,
 }
@@ -313,27 +360,39 @@ impl Worker {
             self.ctx.request_repaint();
         };
         match command {
-            Command::List { side, number, place } => {
+            Command::List { number, place } => {
                 let work = async {
-                    let backend = hub.open(place.profile, Access::Read).await?;
-                    let path = if place.path.is_empty() { backend.home().await? } else { place.path };
-                    Ok::<_, Error>((backend.list(&path).await?, path))
+                    // The server may have closed an unused connection, so a new one is tried once.
+                    let mut again = place.profile.is_some();
+                    loop {
+                        let backend = hub.open(place.profile, Access::Read).await?;
+                        let listing = async {
+                            let path = if place.path.is_empty() { backend.home().await? } else { place.path.clone() };
+                            Ok::<_, Error>((backend.list(&path).await?, path))
+                        };
+                        match listing.await {
+                            Err(Error::Connection(_)) if again => again = false,
+                            other => return other,
+                        }
+                    }
                 };
                 let (entries, path) = tokio::select! {
                     result = work => result?,
                     () = cancel.cancelled() => return Err(Error::Cancelled),
                 };
-                Ok(Event::Listed { side, number, path, entries })
+                Ok(Event::Listed { number, path, entries })
             }
             Command::Copy { source, target, names, ask } => {
                 self.writable(&target)?;
-                let plan = deploy::prepare_files(hub, source, target, names, cancel, &progress).await?;
-                Ok(Event::Planned { plan, after: After::Nothing, ask })
+                let manner = Manner::load(&self.store, target.profile.is_some())?;
+                let (plan, decisions) =
+                    deploy::prepare_copy(hub, source, target, names, &manner, cancel, &progress).await?;
+                Ok(Event::Planned { plan, decisions, after: After::Nothing, ask })
             }
             Command::Delete { root, names } => {
                 self.writable(&root)?;
                 let plan = deploy::prepare_deletion(hub, &root, &names, cancel, &progress).await?;
-                Ok(Event::Planned { plan, after: After::Clear { root, names }, ask: true })
+                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Clear { root, names }, ask: true })
             }
             Command::Deploy { project, target, mode, max_deletes } => {
                 let project = self.store.find_project(&project.to_string())?;
@@ -346,27 +405,33 @@ impl Worker {
                 let pair = Pair::of_project(&project, &target, &profile)?;
                 let options = Options { max_deletes, ..Options::new(mode) };
                 let plan = deploy::prepare(hub, &pair, options, cancel, &progress).await?.plan;
-                Ok(Event::Planned { plan, after: After::Nothing, ask: true })
+                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Nothing, ask: true })
             }
             Command::Sync { source, target, mode, max_deletes } => {
                 self.writable(&target)?;
                 let pair = self.pair(source, target)?;
                 let options = Options { max_deletes, ..Options::new(mode) };
                 let plan = deploy::prepare(hub, &pair, options, cancel, &progress).await?.plan;
-                Ok(Event::Planned { plan, after: After::Nothing, ask: true })
+                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Nothing, ask: true })
             }
             Command::Restore { job, withdraw } => {
                 let plan = deploy::prepare_restore(hub, &self.backups, job, &[], withdraw).await?;
-                Ok(Event::Planned { plan, after: After::Nothing, ask: true })
+                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Nothing, ask: true })
             }
             Command::Execute { plan, after, .. } => {
                 let verify = self.store.setting(VERIFY)?.unwrap_or(false);
                 let run = Run { hub, queue: &self.queue, backups: &self.backups, verify, cancel };
                 let done = deploy::execute(&run, plan).await?;
-                if let (0, After::Clear { root, names }) = (done.code, after) {
-                    ops::clear(hub, &root, &names).await?;
+                let mut sent = None;
+                match after {
+                    After::Clear { root, names } if done.code == 0 => ops::clear(hub, &root, &names).await?,
+                    After::Sent { mut draft, sha256 } if done.code == 0 => {
+                        drafts::sent(&self.store, &self.drafts, &mut draft, sha256)?;
+                        sent = Some(*draft);
+                    }
+                    _ => {}
                 }
-                Ok(Event::Executed(done))
+                Ok(Event::Executed(Box::new(done), sent))
             }
             Command::Clear { root, names } => {
                 self.writable(&root)?;
@@ -395,6 +460,38 @@ impl Worker {
                 let profile = self.store.profile(id)?;
                 hub.open_profile(&profile, Access::Read).await?;
                 Ok(Event::Connected(profile.name))
+            }
+            Command::Edit { place, name, previous } => {
+                let draft = drafts::open(hub, &self.drafts, &place, &name, previous.as_deref(), cancel).await?;
+                Ok(Event::Fetched(draft))
+            }
+            Command::Publish { draft } => {
+                let file = draft.file(&self.drafts);
+                let sha256 = tokio::task::spawn_blocking(move || drafts::digest(&file))
+                    .await
+                    .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+                if sha256 == draft.sha256 {
+                    return Ok(Event::Unchanged(*draft));
+                }
+                let plan = drafts::prepare(hub, &self.drafts, &draft, cancel).await?;
+                Ok(Event::Planned {
+                    plan,
+                    decisions: Decisions::new(),
+                    after: After::Sent { draft, sha256 },
+                    ask: true,
+                })
+            }
+            Command::Shell { place } => {
+                let id = place.profile.ok_or_else(|| Error::Unsupported(msg!("feature.shell")))?;
+                let session = tokio::select! {
+                    result = hub.shell(id, terminal::SIZE) => result?,
+                    () = cancel.cancelled() => return Err(Error::Cancelled),
+                };
+                Ok(Event::Shell(place, session))
+            }
+            Command::Theirs { draft } => {
+                let path = drafts::theirs(hub, &self.drafts, &draft, cancel).await?;
+                Ok(Event::Theirs(draft.id, path))
             }
         }
     }

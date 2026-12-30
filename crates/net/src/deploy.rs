@@ -4,16 +4,17 @@
 //! agent goes through a plan: it carries the expected state of both sides,
 //! needs a consent and leaves a copy of whatever it replaces.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
 use futures::stream::{StreamExt, TryStreamExt};
 use plikret_core::i18n::Message;
+use plikret_core::manner::Manner;
 use plikret_core::model::{
-    Deployment, EntryKind, Environment, Event, Item, Location, Operation, Profile, Project, Signature, Transfer,
-    TransferState, Verification,
+    Deployment, EntryKind, Environment, Event, Item, Location, Operation, Profile, Project, Protocol, Signature,
+    Transfer, TransferState, Verification,
 };
 use plikret_core::plan::{self, Action, ActionKind, Inventory, Mode, Options, Plan, Revision};
 use plikret_core::rules::{Matcher, RuleSet};
@@ -32,6 +33,9 @@ use crate::{Backend, local, scan};
 const PARALLEL: usize = 16;
 /// Space left on the disk after saving copies.
 const RESERVE: u64 = 256 * 1024 * 1024;
+
+/// Decisions about files, by their paths.
+pub type Decisions = BTreeMap<String, ActionKind>;
 
 /// Two directories compared with each other.
 #[derive(Clone, Debug)]
@@ -72,7 +76,8 @@ pub fn describe(profile: &Profile) -> String {
     format!("{}, {}, {}:{}", profile.environment.label(), profile.name, profile.host, profile.port)
 }
 
-fn pair_key(source: &Location, target: &Location) -> String {
+/// Key under which the last common state of two directories is stored.
+pub(crate) fn pair_key(source: &Location, target: &Location) -> String {
     let side = |l: &Location| format!("{}:{}", l.profile.map(|p| p.to_string()).unwrap_or_default(), l.path);
     format!("{}>{}", side(source), side(target))
 }
@@ -147,6 +152,9 @@ pub async fn prepare(
     let mut actions = plan::compare(&a, &b, &baseline, &pair.rules, options)?;
     respect_protection(hub, pair, options.mode, &mut actions)?;
     remember_agreement(hub, &key, &baseline, &actions)?;
+    if pair.only.is_some() {
+        offer(&target, &pair.target.path, &a, &b, &mut actions).await?;
+    }
     let policy = policy(hub, &pair.source, &pair.target, &pair.rules)?;
     let mut plan =
         Plan::new(pair.label.clone(), options.mode, pair.source.clone(), pair.target.clone(), policy, actions);
@@ -171,7 +179,12 @@ fn respect_protection(hub: &Hub, pair: &Pair, mode: Mode, actions: &mut [Action]
                 ActionKind::Skip => false,
                 ActionKind::Conflict => true,
                 ActionKind::CreateBack | ActionKind::ReplaceBack => backward,
-                ActionKind::Create | ActionKind::Replace | ActionKind::Delete | ActionKind::Blocked => !backward,
+                ActionKind::Create
+                | ActionKind::Replace
+                | ActionKind::Resume
+                | ActionKind::Rename
+                | ActionKind::Delete
+                | ActionKind::Blocked => !backward,
             };
             if concerned && let Some(rule) = guard.rule(&paths::join(&place.path, &a.path)?) {
                 (a.kind, a.size, a.reason) = (ActionKind::Skip, 0, plan::protected_by(rule));
@@ -179,6 +192,71 @@ fn respect_protection(hub: &Hub, pair: &Pair, mode: Mode, actions: &mut [Action]
         }
     }
     Ok(())
+}
+
+/// Notes what can be done with files that already exist in the target.
+async fn offer(target: &dyn Backend, root: &str, a: &Inventory, b: &Inventory, actions: &mut [Action]) -> Result<()> {
+    let resumable = target.capabilities().resume_upload;
+    let concerned = |a: &Action| {
+        matches!(a.kind, ActionKind::Replace | ActionKind::Conflict) && a.source.is_some() && a.target.is_some()
+    };
+    if !actions.iter().any(concerned) {
+        return Ok(());
+    }
+    // Only the chosen entries of the main directory are known so far.
+    let mut taken: HashSet<String> = target.list(root).await?.iter().map(|e| e.name.to_lowercase()).collect();
+    taken.extend(a.entries.keys().chain(b.entries.keys()).map(|p| p.to_lowercase()));
+    for action in actions.iter_mut().filter(|a| concerned(a)) {
+        action.resumable = resumable;
+        let folder = action.path.len() - paths::file_name(&action.path).len();
+        let (folder, name) = action.path.split_at(folder);
+        let (stem, extension) = match name.rfind('.') {
+            Some(dot) if dot > 0 => name.split_at(dot),
+            _ => (name, ""),
+        };
+        let free = (1..).map(|n| format!("{folder}{stem} ({n}){extension}")).find(|p| taken.insert(p.to_lowercase()));
+        action.spare = free;
+    }
+    Ok(())
+}
+
+/// Compares chosen entries and finds what the given manner decides about
+/// existing files. The other ones still wait for a person.
+pub async fn prepare_copy(
+    hub: &Hub,
+    source: Location,
+    target: Location,
+    names: Vec<String>,
+    manner: &Manner,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(usize) + Sync),
+) -> Result<(Plan, Decisions)> {
+    let ftp = |place: &Location| {
+        let Some(id) = place.profile else { return Ok::<_, Error>(None) };
+        Ok(Some(matches!(hub.store.profile(id)?.protocol, Protocol::Ftp | Protocol::Ftps | Protocol::FtpsImplicit)))
+    };
+    // Other protocols have no notion of a text, so nothing would undo the
+    // conversion made by an FTP server.
+    let convertible = source.profile != target.profile
+        && matches!((ftp(&source)?, ftp(&target)?), (Some(true), Some(true) | None) | (None, Some(true)));
+    let mut plan = prepare_files(hub, source, target, names, cancel, progress).await?;
+    if convertible {
+        for a in &mut plan.actions {
+            a.text = manner.types.is_text(paths::file_name(&a.path));
+        }
+    }
+    let decisions = plan.actions.iter().filter_map(|a| Some((a.path.clone(), manner.existing.decide(a)?))).collect();
+    Ok((plan, decisions))
+}
+
+/// Whether every existing file was decided about, by a person or by the
+/// chosen manner of copying.
+pub fn is_settled(plan: &Plan) -> bool {
+    plan.actions.iter().all(|a| match a.kind {
+        ActionKind::Replace | ActionKind::ReplaceBack | ActionKind::Resume => a.reason.is("reason.decision"),
+        ActionKind::Conflict | ActionKind::Blocked | ActionKind::Delete => false,
+        _ => true,
+    })
 }
 
 /// Compares chosen entries with a directory they are to be copied to.
@@ -238,6 +316,9 @@ pub async fn prepare_deletion(
                 reason: msg!("reason.chosen"),
                 source: None,
                 target: Some(entry.signature()),
+                text: false,
+                spare: None,
+                resumable: false,
             });
         }
     }
@@ -295,7 +376,10 @@ fn remember_agreement(hub: &Hub, key: &str, baseline: &plan::Baseline, actions: 
 /// Whether the plan needs more than the command that created it.
 pub fn needs_consent(plan: &Plan, target: Option<&Profile>) -> bool {
     let s = plan.summary();
-    let replaces = plan.actions.iter().any(|a| matches!(a.kind, ActionKind::Replace | ActionKind::ReplaceBack));
+    let replaces = plan
+        .actions
+        .iter()
+        .any(|a| matches!(a.kind, ActionKind::Replace | ActionKind::ReplaceBack | ActionKind::Resume));
     (s.writes + s.deletes > 0)
         && (s.deletes > 0 || replaces || target.is_some_and(|p| p.environment == Environment::Prod))
 }
@@ -488,6 +572,8 @@ fn transfer(run: &Run<'_>, plan: &Plan, a: &Action, job: Uuid) -> Result<Transfe
     let previous = run.queue.take_interrupted(&source, &target, from.as_ref())?;
     let mut t = previous.unwrap_or_else(|| Transfer::new(job, source, target, a.size));
     t.job = job;
+    t.text = a.text;
+    t.append = a.kind == ActionKind::Resume;
     t.source_state.clone_from(from);
     t.target_state = Some(to.clone());
     t.verify_content = run.verify || from.as_ref().is_some_and(|s| s.sha256.is_some());
@@ -514,7 +600,10 @@ pub fn copy_path(backups: &Path, copy: &Backup) -> PathBuf {
 /// Saves everything the plan is going to replace or delete.
 async fn save_copies(run: &Run<'_>, plan: &Plan, actions: &[&Action], job: Uuid) -> Result<Vec<Backup>> {
     let old = |a: &Action| {
-        if matches!(a.kind, ActionKind::CreateBack | ActionKind::ReplaceBack) {
+        // Every byte of a continued file stays where it is.
+        if a.kind == ActionKind::Resume {
+            None
+        } else if matches!(a.kind, ActionKind::CreateBack | ActionKind::ReplaceBack) {
             a.source.clone()
         } else {
             a.target.clone()
@@ -528,7 +617,8 @@ async fn save_copies(run: &Run<'_>, plan: &Plan, actions: &[&Action], job: Uuid)
     if needed > 0 {
         tokio::fs::create_dir_all(&dir).await?;
     }
-    let copies = futures::stream::iter(actions.iter().map(|&a| {
+    let kept = actions.iter().filter(|a| a.kind != ActionKind::Resume);
+    let copies = futures::stream::iter(kept.map(|&a| {
         let state = old(a);
         async move {
             let back = matches!(a.kind, ActionKind::CreateBack | ActionKind::ReplaceBack);
@@ -622,6 +712,8 @@ async fn record(
         let state = match (source.clone(), after.get(&a.path).cloned().flatten()) {
             // Content restored from a copy has no counterpart in the source.
             _ if plan.revision.is_some() => None,
+            // The new name exists only in the target.
+            _ if a.kind == ActionKind::Rename => None,
             (Some(from), Some(to)) => Some(if back { (to, from) } else { (from, to) }),
             _ => None,
         };
@@ -705,6 +797,9 @@ pub async fn prepare_restore(
                 reason,
                 source: from,
                 target: state,
+                text: false,
+                spare: None,
+                resumable: false,
             })
         }
     }))

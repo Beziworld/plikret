@@ -2,7 +2,6 @@
 
 use std::sync::mpsc::Sender;
 
-use eframe::egui;
 use plikret_core::i18n::{self, Language};
 use plikret_core::system::Signal;
 

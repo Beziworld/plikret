@@ -77,6 +77,34 @@ pub enum ActionKind {
     Skip,
     /// The state of one side is unknown.
     Blocked,
+    /// Sends the missing end of a file whose beginning is in the target.
+    Resume,
+    /// Saves the file under a free name next to the existing one.
+    Rename,
+}
+
+impl Action {
+    /// Decisions that a person can make about this file.
+    pub fn choices(&self, mode: Mode) -> Vec<ActionKind> {
+        let mut out = Vec::new();
+        if matches!(self.kind, ActionKind::Conflict | ActionKind::Replace) {
+            out.push(ActionKind::Replace);
+            if mode == Mode::TwoWay && self.target.is_some() {
+                out.push(ActionKind::ReplaceBack);
+            }
+            let shorter = self.source.as_ref().zip(self.target.as_ref()).is_some_and(|(a, b)| b.size < a.size);
+            if self.resumable && shorter {
+                out.push(ActionKind::Resume);
+            }
+            if self.spare.is_some() {
+                out.push(ActionKind::Rename);
+            }
+        }
+        if !out.is_empty() || self.kind == ActionKind::Blocked {
+            out.push(ActionKind::Skip);
+        }
+        out
+    }
 }
 
 impl ActionKind {
@@ -98,6 +126,8 @@ impl ActionKind {
             Self::Conflict => t!("action.conflict"),
             Self::Skip => t!("action.skip"),
             Self::Blocked => t!("action.blocked"),
+            Self::Resume => t!("action.resume"),
+            Self::Rename => t!("action.rename"),
         }
     }
 }
@@ -113,6 +143,15 @@ pub struct Action {
     pub reason: Message,
     pub source: Option<Signature>,
     pub target: Option<Signature>,
+    /// Line endings are converted on the way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text: bool,
+    /// Free path for [`ActionKind::Rename`], known only while deciding.
+    #[serde(skip)]
+    pub spare: Option<String>,
+    /// The target can continue existing files, known only while deciding.
+    #[serde(skip)]
+    pub resumable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +246,9 @@ pub fn compare(
                 reason,
                 source: sig_a.clone(),
                 target: sig_b.clone(),
+                text: false,
+                spare: None,
+                resumable: false,
             });
         };
         if let Some(rule) = rules.protected(path) {
@@ -396,6 +438,11 @@ impl Plan {
             let possible = match kind {
                 ActionKind::Create | ActionKind::Replace => a.source.is_some(),
                 ActionKind::CreateBack | ActionKind::ReplaceBack => a.target.is_some(),
+                ActionKind::Resume => match (&a.source, &a.target) {
+                    (Some(source), Some(target)) => a.resumable && target.size < source.size,
+                    _ => false,
+                },
+                ActionKind::Rename => a.source.is_some() && a.spare.is_some(),
                 ActionKind::Skip => true,
                 ActionKind::Delete | ActionKind::Conflict | ActionKind::Blocked => false,
             };
@@ -406,10 +453,23 @@ impl Plan {
                 continue;
             }
             a.size = match kind {
-                ActionKind::Create | ActionKind::Replace => a.source.as_ref().map_or(0, |s| s.size),
+                ActionKind::Create | ActionKind::Replace | ActionKind::Rename => {
+                    a.source.as_ref().map_or(0, |s| s.size)
+                }
+                ActionKind::Resume => {
+                    let size = |s: &Option<Signature>| s.as_ref().map_or(0, |s| s.size);
+                    size(&a.source) - size(&a.target)
+                }
                 ActionKind::CreateBack | ActionKind::ReplaceBack => a.target.as_ref().map_or(0, |s| s.size),
                 _ => 0,
             };
+            // Continuing a file is possible only with identical bytes.
+            a.text &= kind != ActionKind::Resume;
+            if let (ActionKind::Rename, Some(spare)) = (kind, a.spare.take()) {
+                let previous = std::mem::replace(&mut a.path, spare);
+                a.from.get_or_insert(previous);
+                a.target = None;
+            }
             a.kind = kind;
             a.reason = msg!("reason.decision");
         }

@@ -1,8 +1,10 @@
 ﻿; Plikret installer (Inno Setup 6). Build: packaging/build.ps1
 ;
-; The program is installed for the current user without administrator rights.
-; The vault is bound to that account, and updates replace files in the program
-; directory, so the directory has to belong to the user.
+; The installer itself runs with the rights of the current user. The vault is
+; bound to that account, and updates replace files in the program directory, so
+; the directory has to belong to the user. In a protected place, such as Program
+; Files, Windows asks once for consent to create that directory; nothing else
+; runs with administrator rights.
 ;
 ; Silent installation: Plikret-setup.exe /VERYSILENT /DIR="D:\Plikret"
 ;   /DATADIR="D:\Data"                   data outside the program directory
@@ -12,7 +14,9 @@
 #ifndef Version
   #error Pass the version with /DVersion=x.y.z
 #endif
-#define Id "{B7E3C1D4-5A0F-4C62-9E1B-2F6D8A94C7E5}"
+#ifndef Id
+  #define Id "{B7E3C1D4-5A0F-4C62-9E1B-2F6D8A94C7E5}"
+#endif
 
 [Setup]
 AppId={{#Id}
@@ -67,8 +71,14 @@ pl.DataSuffix=-dane
 en.DataSuffix=-data
 pl.DataBad=Podaj pełną ścieżkę do katalogu, w którym możesz zapisywać.
 en.DataBad=Enter the full path of a directory you can write to.
-pl.AppBad=Nie możesz zapisywać w tym katalogu. Wybierz inny, na przykład %1. Program aktualizuje się bez uprawnień administratora, więc jego katalog musi należeć do Ciebie.
-en.AppBad=You cannot write to this directory. Choose another one, for example %1. The program updates itself without administrator rights, so its directory has to belong to you.
+pl.AppBad=Nie możesz zapisywać w tym katalogu, a nie jest on pusty. Wybierz nowy lub pusty katalog.
+en.AppBad=You cannot write to this directory and it is not empty. Choose a new or an empty directory.
+pl.AppName=Ścieżka katalogu programu nie może zawierać znaku %.
+en.AppName=The path of the program directory cannot contain the character %.
+pl.Consent=Windows chroni ten katalog i przed instalacją poprosi o zgodę administratora.%nInstalator utworzy katalog i nada do niego prawa Twojemu kontu.%nPóźniejsze aktualizacje nie będą już o nic pytać.
+en.Consent=Windows protects this directory and will ask for administrator consent.%nThe installer will create it and give your account access to it.%nLater updates will not ask for anything.
+pl.ConsentMissing=Katalog %1 nie został utworzony, bo zabrakło zgody administratora. Kliknij Wstecz i spróbuj ponownie albo wybierz katalog, w którym możesz zapisywać.
+en.ConsentMissing=The directory %1 was not created, because administrator consent was not given. Click Back and try again, or choose a directory you can write to.
 pl.ModeTitle=Praca w tle
 en.ModeTitle=Background work
 pl.ModeText=Co ma się dziać po zamknięciu okna?
@@ -136,22 +146,32 @@ var
 
 function GetDriveType(Root: String): Cardinal; external 'GetDriveTypeW@kernel32.dll stdcall';
 
-{ Prefers a drive without the system, so that nothing depends on the user profile. }
-function DefaultDir(Param: String): String;
+{ The first fixed drive without the system, or the system drive when there is no other. }
+function ProgramDrive: String;
 var
   Index: Integer;
-  Root: String;
 begin
+  Result := ExpandConstant('{sd}');
   for Index := Ord('D') to Ord('Z') do
-  begin
-    Root := Chr(Index) + ':\';
-    if (GetDriveType(Root) = FixedDrive) and (CompareText(Chr(Index) + ':', ExpandConstant('{sd}')) <> 0) then
+    if (GetDriveType(Chr(Index) + ':\') = FixedDrive) and (CompareText(Chr(Index) + ':', ExpandConstant('{sd}')) <> 0) then
     begin
-      Result := Root + 'Plikret';
+      Result := Chr(Index) + ':';
       Exit;
     end;
-  end;
-  Result := ExpandConstant('{sd}\Plikret');
+end;
+
+{ The constant autopf would point to AppData, because the installer runs without administrator rights. }
+function DefaultDir(Param: String): String;
+begin
+  if CompareText(ProgramDrive, ExpandConstant('{sd}')) = 0 then
+    Result := ExpandConstant('{commonpf}\Plikret')
+  else
+    Result := ProgramDrive + '\Program Files\Plikret';
+end;
+
+function SuggestedDataDir: String;
+begin
+  Result := ProgramDrive + '\Plikret' + CustomMessage('DataSuffix');
 end;
 
 { Settings of an existing installation belong to the user and stay unchanged. }
@@ -228,6 +248,49 @@ begin
   Result := (Length(Dir) > 3) and ((Copy(Dir, 2, 2) = ':\') or (Copy(Dir, 1, 2) = '\\'));
 end;
 
+function IsEmptyDir(Dir: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := True;
+  if FindFirst(AddBackslash(Dir) + '*', Entry) then
+  try
+    repeat
+      if (Entry.Name <> '.') and (Entry.Name <> '..') then
+        Result := False;
+    until not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+end;
+
+{ Access is changed only for a new or an empty directory, never for one that already serves something else. }
+function AppDirProblem(Dir: String): String;
+begin
+  Result := '';
+  if CanWrite(Dir) then
+    Exit;
+  if Pos('%', Dir) > 0 then
+    Result := CustomMessage('AppName')
+  else if (Length(RemoveBackslashUnlessRoot(Dir)) <= 3) or not IsEmptyDir(Dir) then
+    Result := CustomMessage('AppBad');
+end;
+
+{ Leaves the directory to the system, administrators and the user of the program. }
+function AccessArguments(Dir: String): String;
+begin
+  Result := '"' + Dir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "' + GetEnv('USERDOMAIN') + '\' + GetUserNameString + ':(OI)(CI)F"';
+end;
+
+function CreateProtectedDir(Dir: String): Boolean;
+var
+  Arguments: String;
+  Code: Integer;
+begin
+  Arguments := '/d /s /c "mkdir "' + Dir + '" 2>nul & "' + ExpandConstant('{sys}\icacls.exe') + '" ' + AccessArguments(Dir) + '"';
+  Result := ShellExec('runas', ExpandConstant('{sys}\cmd.exe'), Arguments, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and CanWrite(Dir);
+end;
+
 function DataDirProblem: String;
 begin
   Result := '';
@@ -240,15 +303,15 @@ var
   Problem: String;
 begin
   Problem := '';
-  if (CurPageID = wpSelectDir) and not CanWrite(WizardDirValue) then
-    Problem := FmtMessage(CustomMessage('AppBad'), [DefaultDir('')]);
+  if CurPageID = wpSelectDir then
+    Problem := AppDirProblem(WizardDirValue);
   if CurPageID = DataDirPage.ID then
     Problem := DataDirProblem;
   Result := Problem = '';
   if not Result then
     SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK)
   else if (CurPageID = DataPage.ID) and (DataDirPage.Values[0] = '') then
-    DataDirPage.Values[0] := RemoveBackslashUnlessRoot(WizardDirValue) + CustomMessage('DataSuffix');
+    DataDirPage.Values[0] := SuggestedDataDir;
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
@@ -256,6 +319,8 @@ var
   Data: String;
 begin
   Result := MemoDirInfo;
+  if not CanWrite(WizardDirValue) then
+    Result := Result + NewLine + NewLine + CustomMessage('Consent');
   if not IsUpdate then
   begin
     Data := AddBackslash(WizardDirValue) + 'data';
@@ -272,12 +337,16 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
+  Dir: String;
 begin
   Result := '';
+  Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
   if not IsUpdate then
     Result := DataDirProblem;
-  if (Result = '') and not CanWrite(ExpandConstant('{app}')) then
-    Result := FmtMessage(CustomMessage('AppBad'), [DefaultDir('')]);
+  if Result = '' then
+    Result := AppDirProblem(Dir);
+  if (Result = '') and not CanWrite(Dir) and not CreateProtectedDir(Dir) then
+    Result := FmtMessage(CustomMessage('ConsentMissing'), [Dir]);
   if (Result = '') and FileExists(ExpandConstant('{app}\plikret-app.exe')) then
     if not Exec(ExpandConstant('{app}\plikret-app.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
       Result := CustomMessage('CloseFailed');
@@ -300,14 +369,13 @@ end;
 { A new directory outside the user profile would be writable for other accounts of this computer. }
 procedure CreateProgramDir;
 var
-  Dir, Arguments: String;
+  Dir: String;
   Code: Integer;
 begin
-  Dir := ExpandConstant('{app}');
+  Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
   if DirExists(Dir) or not ForceDirectories(Dir) then
     Exit;
-  Arguments := '"' + Dir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "' + GetEnv('USERDOMAIN') + '\' + GetUserNameString + ':(OI)(CI)F"';
-  if not Exec(ExpandConstant('{sys}\icacls.exe'), Arguments, '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+  if not Exec(ExpandConstant('{sys}\icacls.exe'), AccessArguments(Dir), '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     Log('Restricting access to the program directory failed.');
 end;
 

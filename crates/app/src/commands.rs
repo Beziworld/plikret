@@ -1,7 +1,8 @@
 //! Commands available in menus, on the toolbar, by keys and by searching.
 
-use eframe::egui::{self, Align2, Area, FontId, Id, Key, Modal, Modifiers, Order, Role, ScrollArea, Sense, WidgetInfo};
-use eframe::egui::{Color32, Ui, pos2, vec2};
+use egui::{self, Align2, Area, FontId, Id, Key, Modal, Modifiers, Order, Role, ScrollArea, Sense, WidgetInfo};
+use egui::{Color32, Ui, pos2, vec2};
+use plikret_core::manner::TransferType;
 use plikret_core::model::{Location, Profile, Project};
 use plikret_core::t;
 use plikret_core::text::printable;
@@ -12,6 +13,8 @@ use crate::sites::full_name;
 use crate::theme::palette;
 use crate::widgets::{RADIUS, cell, cell_with, icon, input};
 
+const SHELL_KEYS: &str = "Ctrl+`";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Do {
     NewSite,
@@ -20,10 +23,15 @@ pub enum Do {
     NewProject,
     Quit,
     SelectAll,
+    /// Opens the selected files in the chosen editor.
+    Edit,
     Rename,
     Mode,
     Delete,
     NewDir,
+    CloseTab,
+    NextTab,
+    PreviousTab,
     Filter,
     EditPath,
     Bookmark,
@@ -40,6 +48,10 @@ pub enum Do {
     Differences,
     Link,
     Swap,
+    /// Shows the terminal of the opened server.
+    Shell,
+    /// Chooses the type of FTP transfers.
+    Type(TransferType),
     Pause,
     Resume,
     Clear,
@@ -58,13 +70,14 @@ pub enum Do {
 
 impl Do {
     /// Commands offered by the search, most common first.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 49] = [
         Self::NewSite,
         Self::Right,
         Self::Left,
         Self::Sync,
         Self::Compare,
         Self::Differences,
+        Self::Edit,
         Self::NewDir,
         Self::Rename,
         Self::Mode,
@@ -77,11 +90,18 @@ impl Do {
         Self::Forward,
         Self::Up,
         Self::Bookmark,
+        Self::CloseTab,
+        Self::NextTab,
+        Self::PreviousTab,
         Self::Swap,
         Self::Link,
+        Self::Shell,
         Self::Pause,
         Self::Resume,
         Self::Clear,
+        Self::Type(TransferType::Auto),
+        Self::Type(TransferType::Ascii),
+        Self::Type(TransferType::Binary),
         Self::NewProject,
         Self::Import,
         Self::Export,
@@ -110,6 +130,10 @@ impl Do {
             Self::NewProject => t!("app.new_project"),
             Self::Quit => t!("app.quit"),
             Self::SelectAll => t!("app.select_all"),
+            Self::Edit => t!("app.edit"),
+            Self::CloseTab => t!("app.close_tab"),
+            Self::NextTab => t!("app.next_tab"),
+            Self::PreviousTab => t!("app.previous_tab"),
             Self::Rename => t!("app.rename"),
             Self::Mode => t!("app.permissions"),
             Self::Delete => t!("app.delete"),
@@ -128,6 +152,8 @@ impl Do {
             Self::Differences => t!("app.only_differences"),
             Self::Link => t!("app.link"),
             Self::Swap => t!("app.swap"),
+            Self::Shell => t!("app.shell"),
+            Self::Type(mode) => t!("app.type_of", name = mode.label()),
             Self::Pause => t!("app.pause_all"),
             Self::Resume => t!("app.resume_all"),
             Self::Clear => t!("app.clear_finished"),
@@ -152,12 +178,16 @@ impl Do {
             Self::NewProject => Icon::Layers,
             Self::Quit => Icon::X,
             Self::SelectAll => Icon::Check,
+            Self::Edit => Icon::Pencil,
+            Self::CloseTab => Icon::X,
+            Self::NextTab => Icon::ArrowRight,
+            Self::PreviousTab => Icon::ArrowLeft,
             Self::Rename => Icon::TextCursorInput,
             Self::Mode => Icon::LockKeyhole,
             Self::Delete => Icon::Trash2,
             Self::NewDir => Icon::FolderPlus,
             Self::Filter => Icon::Filter,
-            Self::EditPath => Icon::Pencil,
+            Self::EditPath => Icon::FolderOpen,
             Self::Bookmark => Icon::Star,
             Self::Refresh => Icon::RefreshCw,
             Self::Back => Icon::ArrowLeft,
@@ -169,6 +199,10 @@ impl Do {
             Self::Compare | Self::Differences => Icon::Columns2,
             Self::Link => Icon::Link2,
             Self::Swap => Icon::ArrowLeftRight,
+            Self::Shell => Icon::SquareTerminal,
+            Self::Type(TransferType::Auto) => Icon::File,
+            Self::Type(TransferType::Ascii) => Icon::FileText,
+            Self::Type(TransferType::Binary) => Icon::FileArchive,
             Self::Pause => Icon::Pause,
             Self::Resume => Icon::Play,
             Self::Clear => Icon::CircleCheck,
@@ -178,7 +212,7 @@ impl Do {
             Self::Theme => Icon::Sun,
             Self::Palette => Icon::Search,
             Self::Lock => Icon::Lock,
-            Self::Keys => Icon::SquareTerminal,
+            Self::Keys => Icon::Info,
             Self::About => Icon::Info,
             Self::Update => Icon::CircleArrowUp,
             Self::Restart => Icon::RotateCcw,
@@ -189,6 +223,10 @@ impl Do {
         match self {
             Self::NewSite => "Ctrl+N",
             Self::SelectAll => "Ctrl+A",
+            Self::Edit => "F4",
+            Self::CloseTab => "Ctrl+W",
+            Self::NextTab => "Ctrl+Tab",
+            Self::PreviousTab => "Ctrl+Shift+Tab",
             Self::Rename => "F2",
             Self::Delete => "Delete",
             Self::NewDir => "F7",
@@ -204,6 +242,7 @@ impl Do {
             Self::Sync => "F8",
             Self::Compare => "F9",
             Self::Swap => "Ctrl+U",
+            Self::Shell => SHELL_KEYS,
             Self::Sidebar => "Ctrl+B",
             Self::Dock => "Ctrl+J",
             Self::Palette => "Ctrl+P",
@@ -223,8 +262,14 @@ impl Do {
             (command, Key::J, Self::Dock),
             (command, Key::F, Self::Filter),
             (command, Key::L, Self::EditPath),
+            (command, Key::Backtick, Self::Shell),
         ];
         let listing = [
+            // The longer combination comes first, because the shorter one also matches it.
+            (command | Modifiers::SHIFT, Key::Tab, Self::PreviousTab),
+            (command, Key::Tab, Self::NextTab),
+            (command, Key::W, Self::CloseTab),
+            (Modifiers::NONE, Key::F4, Self::Edit),
             (command, Key::A, Self::SelectAll),
             (command, Key::D, Self::Bookmark),
             (command, Key::U, Self::Swap),

@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
+use plikret_core::connection::{self, FtpMode, FtpProxy, FtpProxyKind, Proxy, ProxyKind};
 use plikret_core::exchange::{self, Format, Import, ImportItem};
 use plikret_core::i18n::{self, LANGUAGE, Language, Message};
 use plikret_core::location::{install_dir, write_atomic};
+use plikret_core::manner::{self, Existing, Types};
 use plikret_core::model::{
     AgentAccess, Auth, Environment, Event, Profile, Project, Protocol, Target, Transfer, TransferState,
 };
@@ -18,6 +20,7 @@ use plikret_core::text::printable;
 use plikret_core::{Error, Result, msg, path as paths, t};
 use plikret_net::backend::Nobody;
 use plikret_net::hub::{Access, Hub};
+use plikret_net::proxy::Network;
 use plikret_net::update::{PROGRAM, Updater};
 use serde_json::json;
 use uuid::Uuid;
@@ -160,6 +163,8 @@ fn change(session: &Session, p: &mut Profile, f: SiteFields) -> Result<()> {
     p.port = f.port.unwrap_or(p.port);
     p.environment = f.env.map_or(p.environment, Into::into);
     p.read_only = f.read_only.unwrap_or(p.read_only);
+    p.ftp_mode = f.ftp_mode.map_or(p.ftp_mode, Into::into);
+    p.bypass_proxy = f.bypass_proxy.unwrap_or(p.bypass_proxy);
     p.s3.path_style = f.path_style.unwrap_or(p.s3.path_style);
     p.limit_kib = f.limit.unwrap_or(p.limit_kib);
     p.max_connections = f.connections.or(p.max_connections);
@@ -442,6 +447,16 @@ pub fn vault(session: &Session, action: Vault) -> Result<i32> {
     Ok(0)
 }
 
+/// Saves the password of a proxy, or removes one that is no longer needed.
+fn proxy_secret(session: &Session, id: &str, needed: bool, stdin: bool) -> Result<()> {
+    if !needed {
+        return if session.vault().contains(id) { session.vault().remove(id) } else { Ok(()) };
+    }
+    session.unlock()?;
+    let secret = if stdin { read_secret()? } else { session.console.new_password(&msg!("hub.password"))? };
+    session.vault().put(id, &secret)
+}
+
 pub fn config(session: &Session, action: Config) -> Result<i32> {
     let console = &session.console;
     match action {
@@ -450,10 +465,21 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
             let background = session.store.setting(BACKGROUND)?.unwrap_or(false);
             let autostart = system::starts_with_system(&install_dir()?.join(PROGRAM))?;
             let updates: Updates = session.store.setting(UPDATES)?.unwrap_or_default();
+            let ftp_active = session.store.setting(connection::FTP_ACTIVE)?.unwrap_or(false);
+            let proxy: Proxy = session.store.setting(connection::PROXY)?.unwrap_or_default();
+            let ftp_proxy: FtpProxy = session.store.setting(connection::FTP_PROXY)?.unwrap_or_default();
+            let types: Types = session.store.setting(manner::TYPES)?.unwrap_or_default();
+            let upload: Existing = session.store.setting(manner::EXISTING_UPLOAD)?.unwrap_or_default();
+            let download: Existing = session.store.setting(manner::EXISTING_DOWNLOAD)?.unwrap_or_default();
             let json = json!({
                 "language": language.code(), "data": data,
                 "background": background, "autostart": autostart, "updates": updates,
+                "ftpActive": ftp_active, "proxy": proxy, "ftpProxy": ftp_proxy, "transferType": types.mode,
+                "existingUpload": upload, "existingDownload": download,
             });
+            let place = |kind: String, host: &str, port: u16| {
+                if host.is_empty() { kind } else { format!("{kind} {host}:{port}") }
+            };
             let answer = |on| if on { t!("cli.yes") } else { t!("cli.no") };
             let mode = match updates {
                 Updates::Auto => t!("app.updates_auto"),
@@ -467,6 +493,12 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
                     vec![t!("app.background"), answer(background)],
                     vec![t!("app.autostart"), answer(autostart)],
                     vec![t!("app.updates"), mode],
+                    vec![t!("app.ftp_mode"), if ftp_active { FtpMode::Active } else { FtpMode::Passive }.label()],
+                    vec![t!("app.proxy"), place(proxy.kind.label(), &proxy.host, proxy.port)],
+                    vec![t!("app.ftp_proxy"), place(ftp_proxy.kind.label(), &ftp_proxy.host, ftp_proxy.port)],
+                    vec![t!("app.transfer_type"), types.mode.label()],
+                    vec![t!("app.existing_upload"), upload.label()],
+                    vec![t!("app.existing_download"), download.label()],
                 ])
             });
         }
@@ -477,11 +509,66 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
             i18n::set(language);
             console.result(&json!({"language": language.code()}), || t!("cli.saved", name = language.name()));
         }
-        Config::Set { background, autostart, updates } => {
-            system::configure(&session.store, &install_dir()?.join(PROGRAM), background, autostart)?;
+        Config::Set {
+            background,
+            autostart,
+            updates,
+            ftp_active,
+            transfer_type,
+            existing_upload,
+            existing_download,
+        } => {
+            let store = &session.store;
+            if background.is_some() || autostart.is_some() {
+                system::configure(store, &install_dir()?.join(PROGRAM), background, autostart)?;
+            }
+            if let Some(active) = ftp_active {
+                store.set_setting(connection::FTP_ACTIVE, &active)?;
+            }
+            if let Some(mode) = transfer_type {
+                let types: Types = store.setting(manner::TYPES)?.unwrap_or_default();
+                store.set_setting(manner::TYPES, &Types { mode: mode.into(), ..types })?;
+            }
+            for (key, existing) in
+                [(manner::EXISTING_UPLOAD, existing_upload), (manner::EXISTING_DOWNLOAD, existing_download)]
+            {
+                if let Some(existing) = existing {
+                    store.set_setting(key, &Existing::from(existing))?;
+                }
+            }
             if let Some(mode) = updates {
                 session.store.set_setting(UPDATES, &Updates::from(mode))?;
             }
+            return config(session, Config::Show);
+        }
+        Config::Proxy { proxy_kind, server } => {
+            let kind = ProxyKind::from(proxy_kind);
+            let port = server.port.unwrap_or_else(|| kind.default_port());
+            let proxy = if kind == ProxyKind::None {
+                Proxy::default()
+            } else {
+                Proxy { kind, host: server.host, port, user: server.user }
+            };
+            proxy.validate()?;
+            // SOCKS 4 knows only a user name.
+            let login = !proxy.user.is_empty() && kind != ProxyKind::Socks4;
+            proxy_secret(session, Proxy::SECRET, login, server.stdin)?;
+            session.store.set_setting(connection::PROXY, &proxy)?;
+            return config(session, Config::Show);
+        }
+        Config::FtpProxy { proxy_kind, server, proxy_command } => {
+            let kind = FtpProxyKind::from(proxy_kind);
+            let mut proxy = FtpProxy::default();
+            if kind != FtpProxyKind::None {
+                proxy =
+                    FtpProxy { kind, host: server.host, port: server.port.unwrap_or(21), user: server.user, ..proxy };
+            }
+            if !proxy_command.is_empty() {
+                proxy.commands = proxy_command.join("\n");
+            }
+            proxy.validate()?;
+            proxy_secret(session, FtpProxy::SECRET, !proxy.user.is_empty(), server.stdin)?;
+            session.store.set_setting(connection::FTP_PROXY, &proxy)?;
             return config(session, Config::Show);
         }
         Config::Data { directory } => {
@@ -499,7 +586,8 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
 
 pub async fn update(session: &Session, install: bool) -> Result<i32> {
     let console = &session.console;
-    let updater = Updater::of_this_program()?;
+    let network = Network::load(&session.store, &session.vault())?;
+    let updater = Updater::of_this_program()?.through(network);
     let current = updater.current().clone();
     let progress = |done: u64, total: u64| console.progress(&format!("{} / {}", size(done), size(total)));
     let found = if install { updater.download(&session.cancel, progress).await? } else { updater.check().await? };

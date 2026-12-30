@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use eframe::egui::{RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
+use plikret_core::connection::FtpMode;
 use plikret_core::exchange::{self, Format, Import};
 use plikret_core::location::write_atomic;
 use plikret_core::model::{AgentAccess, Auth, Environment, Profile, Protocol};
@@ -228,6 +229,11 @@ impl Form {
                 items.extend(hosts.map(|o| (Some(o.id), printable(&full_name(o)))));
                 choice(ui, &t!("app.jump"), &mut p.jump, &items);
             }
+            if matches!(p.protocol, Protocol::Ftp | Protocol::Ftps | Protocol::FtpsImplicit) {
+                let modes = FtpMode::ALL.map(|m| (m, m.label()));
+                choice(ui, &t!("app.ftp_mode"), &mut p.ftp_mode, &modes);
+            }
+            switch(ui, &mut p.bypass_proxy, &t!("app.bypass_proxy"));
             field(ui, &t!("app.tags"), &mut self.tags, false);
             field(ui, &t!("app.notes"), &mut p.notes, false);
         });

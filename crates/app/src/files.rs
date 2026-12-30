@@ -1,13 +1,16 @@
 //! Panel with the content of one directory, local or remote.
 
+mod tabs;
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering as Memory};
 
-use eframe::egui::{
+use egui::epaint::StrokeKind;
+use egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Modifiers, Pos2, Rect, Role, ScrollArea,
     Sense, Stroke, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
-use eframe::epaint::StrokeKind;
 use plikret_core::model::{Entry, EntryKind, Environment, Location, Profile};
 use plikret_core::text::{printable, size};
 use plikret_core::{path as paths, t};
@@ -21,8 +24,9 @@ use crate::icons::Icon;
 use crate::theme::{Palette, palette, semibold};
 use crate::widgets::{
     Kind, RADIUS, Tone, badge, button, cell, cell_with, focus_ring, icon, icon_button, input, local_time, menu_item,
-    toggle_icon,
 };
+
+pub use tabs::{Tabs, swap};
 
 const ROW: f32 = 29.0;
 const SIZE: f32 = 76.0;
@@ -32,6 +36,8 @@ const STATE: f32 = 108.0;
 /// Remembered directories of one panel.
 const HISTORY: usize = 50;
 const FOOTER: f32 = 31.0;
+/// Files opened in the editor at once.
+const EDITED: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Column {
@@ -45,7 +51,14 @@ enum Column {
 /// Files dragged from a panel.
 struct Dragged(Side);
 
+/// Numbers are never repeated, so an answer always finds the right tab.
+fn next() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Memory::Relaxed) + 1
+}
+
 pub struct Panel {
+    id: u64,
     side: Side,
     pub place: Location,
     /// Path being typed by the user.
@@ -57,10 +70,14 @@ pub struct Panel {
     cursor: usize,
     anchor: usize,
     filter: String,
-    site_filter: String,
     sort: (Column, bool),
+    /// Number of the last request.
     number: u64,
     loading: bool,
+    /// The content has to be read when the panel is shown.
+    stale: bool,
+    /// Nobody has chosen the place shown by this panel.
+    untouched: bool,
     problem: Option<String>,
     offset: f32,
     height: f32,
@@ -75,7 +92,7 @@ pub struct Panel {
     /// Differences from the other panel, in the order of `entries`.
     states: Option<Vec<State>>,
     only_differences: bool,
-    /// Increases when the listing changes.
+    /// Changes together with the listing.
     pub version: u64,
 }
 
@@ -90,11 +107,14 @@ pub struct Around<'a> {
     pub profiles: &'a [Profile],
     pub active: bool,
     pub bookmarked: bool,
+    /// A double click opens files in the editor instead of copying them.
+    pub edits: bool,
 }
 
 impl Panel {
     pub fn new(side: Side) -> Self {
         Self {
+            id: next(),
             side,
             place: Location { profile: None, path: String::new() },
             path: String::new(),
@@ -104,10 +124,11 @@ impl Panel {
             cursor: 0,
             anchor: 0,
             filter: String::new(),
-            site_filter: String::new(),
             sort: (Column::Name, true),
             number: 0,
             loading: false,
+            stale: false,
+            untouched: true,
             problem: None,
             offset: 0.0,
             height: 0.0,
@@ -119,8 +140,29 @@ impl Panel {
             filtering: false,
             states: None,
             only_differences: false,
-            version: 0,
+            version: next(),
         }
+    }
+
+    /// Panel that reads its content when it is shown for the first time.
+    fn waiting(side: Side, place: Location) -> Self {
+        let path = place.path.clone();
+        let untouched = place.profile.is_none() && path.is_empty();
+        Self { place, path, untouched, stale: true, ..Self::new(side) }
+    }
+
+    /// Reads the directory again at the nearest occasion.
+    pub fn outdate(&mut self) {
+        self.stale = true;
+    }
+
+    /// Nobody has chosen the shown place yet.
+    pub fn is_untouched(&self) -> bool {
+        self.untouched
+    }
+
+    pub fn has_problem(&self) -> bool {
+        self.problem.is_some()
     }
 
     /// Requests a listing; the previous content disappears at once, so an
@@ -147,7 +189,8 @@ impl Panel {
     fn load(&mut self, place: Location) -> Command {
         self.editing = false;
         self.states = None;
-        self.version += 1;
+        self.version = next();
+        self.untouched = place.profile.is_none() && place.path.is_empty();
         if place != self.place {
             self.selected.clear();
             self.filter.clear();
@@ -157,37 +200,35 @@ impl Panel {
         }
         self.path.clone_from(&place.path);
         self.place = place.clone();
-        self.number += 1;
-        (self.loading, self.problem) = (true, None);
-        Command::List { side: self.side, number: self.number, place }
+        self.number = next();
+        (self.loading, self.problem, self.stale) = (true, None, false);
+        Command::List { number: self.number, place }
     }
 
     pub fn refresh(&mut self) -> Command {
         self.open(self.place.clone())
     }
 
-    pub fn listed(&mut self, number: u64, path: String, entries: Vec<Entry>) {
-        if number != self.number {
-            return;
+    fn listed(&mut self, path: &str, entries: Vec<Entry>) {
+        // The same request may have failed before, until a question was answered.
+        (self.loading, self.problem) = (false, None);
+        if !self.editing {
+            self.path = path.into();
         }
-        self.loading = false;
-        self.path.clone_from(&path);
-        self.place.path = path;
+        self.place.path = path.into();
         self.entries = entries;
         self.states = None;
-        self.version += 1;
+        self.version = next();
         let names: BTreeSet<_> = self.entries.iter().map(|e| e.name.as_str()).collect();
         self.selected.retain(|n| names.contains(n.as_str()));
         self.arrange();
     }
 
-    pub fn failed(&mut self, number: u64, problem: String) {
-        if number == self.number {
-            (self.loading, self.problem) = (false, Some(problem));
-            self.entries.clear();
-            self.order.clear();
-            self.version += 1;
-        }
+    fn failed(&mut self, problem: String) {
+        (self.loading, self.problem) = (false, Some(problem));
+        self.entries.clear();
+        self.order.clear();
+        self.version = next();
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -306,13 +347,28 @@ impl Panel {
         self.cursor = row;
     }
 
-    fn enter(&mut self, row: usize, actions: &mut Vec<Action>) {
+    fn enter(&mut self, row: usize, edits: bool, actions: &mut Vec<Action>) {
         let Some(entry) = self.at(row) else { return };
         if matches!(entry.kind, EntryKind::Dir | EntryKind::Symlink) {
             actions.push(Action::Enter(self.side, entry.name.clone()));
         } else if entry.kind == EntryKind::File {
             self.selected = [entry.name.clone()].into();
-            actions.push(Action::Transfer(self.side));
+            if edits {
+                self.edit(actions);
+            } else {
+                actions.push(Action::Transfer(self.side));
+            }
+        }
+    }
+
+    /// Opens the selected files in the editor.
+    fn edit(&self, actions: &mut Vec<Action>) {
+        let chosen = self.entries.iter().filter(|e| e.kind == EntryKind::File && self.selected.contains(&e.name));
+        let files: Vec<_> = chosen.map(|e| e.name.clone()).collect();
+        if files.len() > EDITED {
+            actions.push(Action::Toast(t!("app.edit_too_many", count = EDITED), Tone::Warn));
+        } else {
+            actions.extend(files.into_iter().map(|name| Action::Edit(self.place.clone(), name)));
         }
     }
 
@@ -337,7 +393,7 @@ impl Panel {
             }
         }
         if pressed(Key::Enter, Modifiers::NONE) {
-            self.enter(self.cursor, actions);
+            self.enter(self.cursor, false, actions);
         }
     }
 
@@ -356,6 +412,7 @@ impl Panel {
             Do::SelectAll => {
                 self.selected = self.order.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
             }
+            Do::Edit => self.edit(actions),
             Do::Delete => self.delete(actions),
             Do::Rename => self.rename(actions),
             Do::Mode => self.change_mode(actions),
@@ -388,115 +445,15 @@ impl Panel {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, around: &Around, actions: &mut Vec<Action>) {
-        let p = palette(ui.ctx());
-        let area = ui.max_rect();
-        let line = if around.active { p.accent.lerp_to_gamma(p.line, 0.45) } else { p.line };
-        let round = CornerRadius::same(9);
-        ui.painter().rect_filled(area, round, p.surface);
-        let response = ui.interact(area, ui.scope_id().with("drop"), Sense::hover());
-        let mut inner = ui.new_child(UiBuilder::new().max_rect(area.shrink(1.0)));
-        inner.spacing_mut().item_spacing = vec2(4.0, 0.0);
-        self.head(&mut inner, around, actions);
-        self.path_row(&mut inner, around, actions);
+    /// Everything below the bar with tabs.
+    fn body(&mut self, ui: &mut Ui, around: &Around, actions: &mut Vec<Action>) {
+        self.path_row(ui, around, actions);
         if self.filtering {
-            self.filter_row(&mut inner);
+            self.filter_row(ui);
         }
-        self.header(&mut inner);
-        self.list(&mut inner, actions);
-        self.footer(&mut inner, around.profiles);
-        ui.painter().rect_stroke(area, round, Stroke::new(1.0, line), StrokeKind::Inside);
-        if response.dnd_hover_payload::<Dragged>().is_some_and(|d| d.0 != self.side) {
-            ui.painter().rect_stroke(area, round, Stroke::new(2.0, p.accent), StrokeKind::Inside);
-        }
-        if response.dnd_release_payload::<Dragged>().is_some_and(|d| d.0 != self.side) {
-            actions.push(Action::Transfer(1 - self.side));
-        }
-    }
-
-    /// Name of the opened computer together with the list of servers.
-    fn head(&mut self, ui: &mut Ui, around: &Around, actions: &mut Vec<Action>) {
-        let p = palette(ui.ctx());
-        let area = strip(ui, 44.0);
-        ui.painter().hline(area.x_range(), area.bottom(), Stroke::new(1.0, p.soft));
-        let mut row = inside(ui, area, "head");
-        let ui = &mut row;
-        let current = self.place.profile.and_then(|id| around.profiles.iter().find(|p| p.id == id));
-        let name = current.map_or_else(|| t!("app.this_computer"), |p| printable(&p.name));
-        let sign = if current.is_some() { Icon::Server } else { Icon::Monitor };
-
-        let badges = if current.is_some() { 130.0 } else { 20.0 };
-        let width = (ui.available_width() - badges - 70.0).max(80.0);
-        let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), FontId::new(13.5, semibold()), p.strong);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(width - 58.0);
-        let galley = ui.painter().layout_job(job);
-        let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 58.0, 32.0), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, &name));
-        if response.hovered() {
-            ui.painter().rect_filled(rect, RADIUS, p.hover);
-        }
-        let y = rect.center().y;
-        icon(ui.painter(), sign, pos2(rect.left() + 16.0, y), 17.0, if current.is_some() { p.accent } else { p.info });
-        ui.painter().galley(pos2(rect.left() + 32.0, y - galley.size().y / 2.0), galley, p.strong);
-        icon(ui.painter(), Icon::ChevronDown, pos2(rect.right() - 13.0, y), 13.0, p.muted);
-        focus_ring(ui, &response, rect);
-        let response = response.on_hover_cursor(CursorIcon::PointingHand);
-        egui::Popup::menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            self.places(ui, around.profiles, actions);
-        });
-
-        if let Some(p) = current {
-            environment(ui, p.environment);
-            if p.read_only {
-                badge(ui, &t!("cli.read_only"), Tone::Info);
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let more = icon_button(ui, Icon::Ellipsis, 28.0, true, &t!("app.more_commands"));
-            egui::Popup::menu(&more).show(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for command in [Do::NewDir, Do::SelectAll, Do::Rename, Do::Mode, Do::Delete, Do::EditPath] {
-                    if menu_item(ui, command.icon(), &command.label(), command.keys()) {
-                        actions.extend([Action::Activate(self.side), Action::Do(command)]);
-                    }
-                }
-            });
-            let filter = toggle_icon(ui, Icon::Search, 28.0, true, self.filtering, &t!("app.filter"));
-            if filter.clicked() {
-                self.filtering = !self.filtering;
-                self.focus = self.filtering.then_some(Field::Filter);
-                if !self.filtering && !self.filter.is_empty() {
-                    self.filter.clear();
-                    self.arrange();
-                }
-            }
-        });
-    }
-
-    fn places(&mut self, ui: &mut Ui, profiles: &[Profile], actions: &mut Vec<Action>) {
-        ui.set_width(300.0);
-        let field = ui.add(input(&mut self.site_filter).hint_text(t!("app.search")).desired_width(f32::INFINITY));
-        if !field.has_focus() && ui.memory(|m| m.focused().is_none()) {
-            field.request_focus();
-        }
-        let mut chosen = None;
-        ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if self.site_filter.is_empty() && menu_item(ui, Icon::Monitor, &t!("app.this_computer"), "") {
-                chosen = Some(None);
-            }
-            for p in profiles.iter().filter(|p| p.matches(&self.site_filter, None)) {
-                let name = printable(&crate::sites::full_name(p));
-                if menu_item(ui, Icon::Server, &name, &p.environment.label()) {
-                    chosen = Some(Some(p.id));
-                }
-            }
-        });
-        if let Some(profile) = chosen {
-            self.site_filter.clear();
-            actions.push(Action::Open(self.side, profile));
-            ui.close();
-        }
+        self.header(ui);
+        self.list(ui, around, actions);
+        self.footer(ui, around.profiles);
     }
 
     fn path_row(&mut self, ui: &mut Ui, around: &Around, actions: &mut Vec<Action>) {
@@ -561,18 +518,7 @@ impl Panel {
             actions.push(Action::Activate(self.side));
         }
 
-        let mut parts = Vec::new();
-        let mut path = self.place.path.clone();
-        while !path.is_empty() {
-            let parent = paths::parent(&path).to_owned();
-            let name = path[parent.len().min(path.len())..].trim_matches('/').to_owned();
-            let last = parent == path || name.is_empty();
-            parts.push((if last { path.clone() } else { name }, path));
-            if last {
-                break;
-            }
-            path = parent;
-        }
+        let parts = steps(&self.place.path);
         let star = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(24.0, 24.0));
         let font = FontId::proportional(13.0);
         let galleys: Vec<_> = parts
@@ -694,7 +640,7 @@ impl Panel {
         }
     }
 
-    fn list(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn list(&mut self, ui: &mut Ui, around: &Around, actions: &mut Vec<Action>) {
         let space = (ui.available_height() - FOOTER).max(ROW);
         let (area, background) = ui.allocate_exact_size(vec2(ui.available_width(), space), Sense::click());
         let background_menu = |ui: &mut Ui, panel: &mut Self, actions: &mut Vec<Action>| {
@@ -731,7 +677,7 @@ impl Panel {
             };
             inner.centered_and_justified(|ui| crate::widgets::hint(ui, &text));
         } else {
-            self.rows(&mut inner, actions);
+            self.rows(&mut inner, around, actions);
         }
     }
 
@@ -746,16 +692,19 @@ impl Panel {
             t!("app.selected", count = self.selected.len(), size = size(chosen))
         };
         let server = self.place.profile.and_then(|id| profiles.iter().find(|p| p.id == id));
-        let link = server.map_or_else(|| t!("app.local_disk"), |p| format!("{} · {}", p.protocol.label(), p.port));
+        let mut link = server.map_or_else(|| t!("app.local_disk"), |p| format!("{} · {}", p.protocol.label(), p.port));
+        if server.is_some_and(|p| p.read_only) {
+            link = format!("{} · {link}", t!("cli.read_only"));
+        }
         let row = area.shrink2(vec2(12.0, 0.0));
         let font = FontId::proportional(12.0);
         cell_with(ui, row.with_max_x(row.center().x + 40.0), text, font.clone(), p.muted, false);
         cell_with(ui, row.with_min_x(row.center().x + 50.0), link, font, p.muted, true);
     }
 
-    fn rows(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn rows(&mut self, ui: &mut Ui, around: &Around, actions: &mut Vec<Action>) {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut area = ScrollArea::vertical().id_salt(("rows", self.side)).auto_shrink(false);
+        let mut area = ScrollArea::vertical().id_salt("rows").auto_shrink(false);
         if std::mem::take(&mut self.reveal) {
             let top = self.cursor as f32 * ROW;
             let offset = self.offset.min(top).max(top + ROW - self.height);
@@ -763,13 +712,13 @@ impl Panel {
         }
         let output = area.show_rows(ui, ROW, self.order.len(), |ui, range| {
             for row in range {
-                self.row(ui, row, actions);
+                self.row(ui, row, around, actions);
             }
         });
         (self.offset, self.height) = (output.state.clamped_offset().y, output.inner_rect.height());
     }
 
-    fn row(&mut self, ui: &mut Ui, row: usize, actions: &mut Vec<Action>) {
+    fn row(&mut self, ui: &mut Ui, row: usize, around: &Around, actions: &mut Vec<Action>) {
         let p = palette(ui.ctx());
         let Some(entry) = self.at(row).cloned() else { return };
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click_and_drag());
@@ -823,7 +772,7 @@ impl Panel {
             actions.push(Action::Activate(self.side));
         }
         if response.double_clicked() {
-            self.enter(row, actions);
+            self.enter(row, around.edits, actions);
         }
         if (response.secondary_clicked() || response.drag_started()) && !chosen {
             self.select(row, Modifiers::NONE);
@@ -845,6 +794,9 @@ impl Panel {
             actions.push(Action::Transfer(self.side));
         }
         let mut commands = Vec::new();
+        if entry.kind == EntryKind::File {
+            commands.push(Do::Edit);
+        }
         if self.selected.len() == 1 {
             commands.push(Do::Rename);
         }
@@ -869,18 +821,6 @@ impl Panel {
             }
         }
     }
-}
-
-/// Exchanges the panels and reads both again, because answers that are on the
-/// way belong to the previous sides.
-pub fn swap(panels: &mut [Panel; 2]) -> [Command; 2] {
-    panels.swap(0, 1);
-    let number = panels[0].number.max(panels[1].number);
-    for (side, panel) in panels.iter_mut().enumerate() {
-        (panel.side, panel.number) = (side, number);
-    }
-    let [left, right] = panels;
-    [left.refresh(), right.refresh()]
 }
 
 /// Takes a full-width strip of the panel.
@@ -981,4 +921,36 @@ pub fn tone(environment: Environment) -> Tone {
 
 pub fn environment(ui: &mut Ui, environment: Environment) {
     badge(ui, &environment.label(), tone(environment));
+}
+
+/// Names and paths of a directory and everything above it, from the deepest.
+fn steps(path: &str) -> Vec<(String, String)> {
+    let mut steps = Vec::new();
+    let mut path = path;
+    while !path.is_empty() {
+        let parent = paths::parent(path);
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        let last = parent == path || name.is_empty();
+        steps.push((if last { path } else { name }.to_owned(), path.to_owned()));
+        if last {
+            break;
+        }
+        path = parent;
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_step_has_the_name_of_its_directory() {
+        let names = |path| steps(path).into_iter().map(|(name, _)| name).rev().collect::<Vec<_>>();
+        assert_eq!(names("W:/acme/shop"), ["/", "W:", "acme", "shop"]);
+        assert_eq!(names("W:/"), ["/", "W:"]);
+        assert_eq!(names("/srv/www"), ["/", "srv", "www"]);
+        assert_eq!(names("/"), ["/"]);
+        assert_eq!(steps("W:/acme")[1].1, "W:");
+    }
 }

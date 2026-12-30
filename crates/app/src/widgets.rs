@@ -1,11 +1,11 @@
 //! Controls of the window, drawn with egui primitives.
 
 use chrono::{DateTime, Local, Utc};
-use eframe::egui::{
+use egui::epaint::StrokeKind;
+use egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, RichText, Role, Sense, Shape, Stroke,
     TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
-use eframe::epaint::StrokeKind;
 use plikret_core::i18n::{self, Language};
 
 use crate::icons::Icon;

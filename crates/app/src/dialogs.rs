@@ -1,6 +1,6 @@
 //! Questions that need an answer before the work continues.
 
-use eframe::egui::{self, Id, Key, Modal, RichText, ScrollArea, Ui};
+use egui::{self, Id, Key, Modal, RichText, ScrollArea, Ui};
 use plikret_core::model::{AgentAccess, Deployment, Location, Profile, TransferState};
 use plikret_core::plan::{ActionKind, Mode};
 use plikret_core::store::TrustedHost;
@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::Action;
 use crate::commands::Do;
+use crate::editors;
 use crate::engine::{Command, Engine};
 use crate::plans::Review;
 use crate::theme::{mono, palette};
@@ -38,11 +39,18 @@ pub enum Confirmed {
     Agent(Uuid, AgentAccess),
     /// Removes empty directories and links.
     Clear(Location, Vec<String>),
+    /// Removes an edited file with changes that were not sent.
+    DiscardDraft(Uuid),
+    /// Sends several lines to a terminal.
+    Paste(Uuid, String),
     Quit,
     Restart,
 }
 
 type Answers = Option<Vec<Zeroizing<String>>>;
+
+const SOURCE: &str = env!("CARGO_PKG_REPOSITORY");
+const DONATIONS: &str = "https://suppi.pl/kamilcwiertnia";
 
 pub enum Dialog {
     Notice {
@@ -88,6 +96,13 @@ pub enum Dialog {
         mode: Mode,
         max_deletes: String,
     },
+    /// Choice of the editor before a file is opened for the first time.
+    Editor {
+        place: Location,
+        name: String,
+        program: String,
+        automatic: bool,
+    },
     Keys,
     About,
 }
@@ -119,6 +134,24 @@ impl Dialog {
                 text: format!("{}\n\n{}", error.message(), t!("app.host_changed_hint")),
             },
             error => Self::problem(error.message().to_string()),
+        }
+    }
+
+    /// Whether one answer settles both questions.
+    pub fn is_same_question(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Trust { host, key, .. }, Self::Trust { host: h, key: k, .. }) => host == h && key == k,
+            (Self::Unlock { .. }, Self::Unlock { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// Command that waits for the answer.
+    pub fn retry(self) -> Option<Command> {
+        match self {
+            Self::Trust { retry, .. } => Some(retry),
+            Self::Unlock { retry, .. } => retry,
+            _ => None,
         }
     }
 
@@ -200,7 +233,7 @@ impl Dialog {
                 if choice == Some(true) {
                     let host = TrustedHost { host: host.clone(), key: key.clone(), fingerprint: fingerprint.clone() };
                     match engine.store.trust_host(&host) {
-                        Ok(()) => actions.push(Action::Send(retry.clone())),
+                        Ok(()) => actions.push(Action::Settled(Some(host.host), Some(retry.clone()))),
                         Err(e) => actions.push(Action::ask(Self::problem(e.message().to_string()))),
                     }
                 }
@@ -215,7 +248,7 @@ impl Dialog {
                 match decide(ui, &t!("app.unlock"), !password.is_empty(), Kind::Primary) {
                     Some(true) => match engine.vault().unlock(password) {
                         Ok(()) => {
-                            actions.extend(retry.take().map(Action::Send));
+                            actions.push(Action::Settled(None, retry.take()));
                             true
                         }
                         Err(e) => {
@@ -254,6 +287,19 @@ impl Dialog {
                     actions.extend(change.take().map(Action::Confirmed));
                 }
                 choice.is_some()
+            }
+            Self::Editor { place, name, program, automatic } => {
+                title(ui, &t!("app.editor_choice"));
+                hint(ui, &t!("app.editor_choice_hint"));
+                editor(ui, program);
+                choice(ui, &t!("app.editor_after"), automatic, &after_saving());
+                hint(ui, &t!("app.editor_after_hint"));
+                let answer = decide(ui, &t!("app.edit"), !program.is_empty(), Kind::Primary);
+                if answer == Some(true) {
+                    actions.push(Action::ChooseEditor(program.clone(), *automatic));
+                    actions.push(Action::Edit(place.clone(), name.clone()));
+                }
+                answer.is_some()
             }
             Self::Review(review) => review.show(ui, engine, actions),
             Self::Report(done) => report(ui, done),
@@ -306,6 +352,19 @@ impl Dialog {
             Self::About => {
                 title(ui, &format!("Plikret {}", env!("CARGO_PKG_VERSION")));
                 ui.label(t!("app.about_text"));
+                ui.label(t!("app.about_author", name = env!("CARGO_PKG_AUTHORS")));
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to(t!("app.about_source"), SOURCE);
+                    ui.add_space(8.0);
+                    ui.hyperlink_to(t!("app.about_problems"), format!("{SOURCE}/issues"));
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new(t!("app.about_support")).strong());
+                hint(ui, &t!("app.about_support_text"));
+                if button(ui, &t!("app.about_support_button"), Kind::Secondary).on_hover_text(DONATIONS).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(DONATIONS));
+                }
+                ui.add_space(6.0);
                 hint(ui, &t!("app.about_parts"));
                 ui.label(mono(&engine.data.root().display().to_string()));
                 ui.add_space(6.0);
@@ -313,6 +372,28 @@ impl Dialog {
             }
         }
     }
+}
+
+/// List of editors with a way to point at another one.
+pub fn editor(ui: &mut Ui, program: &mut String) -> bool {
+    let mut changed = false;
+    let mut items = editors::choices(program);
+    if !items.is_empty() {
+        if program.is_empty() {
+            items.insert(0, (String::new(), t!("app.editor_none")));
+        }
+        changed = choice(ui, &t!("app.editor_program"), program, &items);
+    }
+    if button(ui, &t!("app.editor_browse"), Kind::Secondary).clicked()
+        && let Some(path) = editors::browse()
+    {
+        (*program, changed) = (path, true);
+    }
+    changed
+}
+
+pub fn after_saving() -> [(bool, String); 2] {
+    [(false, t!("app.editor_asks")), (true, t!("app.editor_sends"))]
 }
 
 /// Ways of comparing two directories.

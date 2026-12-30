@@ -7,6 +7,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Export, Import, ImportItem};
+use crate::connection::FtpMode;
 use crate::model::{Auth, Profile, Protocol};
 use crate::{Error, Result};
 
@@ -86,6 +87,14 @@ fn session(name: &str, values: &BTreeMap<String, String>, passwords: bool, maste
     if let Some(path) = get("PublicKeyFile") {
         p.auth = Auth::Key { path };
     }
+    p.ftp_mode = match number("FtpPasvMode") {
+        Some(0) => FtpMode::Active,
+        Some(1) => FtpMode::Passive,
+        _ => FtpMode::Default,
+    };
+    if number("ProxyMethod").is_some_and(|m| m > 0) {
+        notes.push(msg!("import.skipped_field", name = "ProxyMethod"));
+    }
     if number("Tunnel") == Some(1) {
         notes.push(msg!("import.tunnel"));
     }
@@ -138,6 +147,11 @@ pub fn export(profiles: &[Profile], passwords: &BTreeMap<Uuid, Zeroizing<String>
         line("UserName", &p.user);
         line("FSProtocol", &fs.to_string());
         line("Ftps", &ftps.to_string());
+        match p.ftp_mode {
+            FtpMode::Default => {}
+            FtpMode::Active => line("FtpPasvMode", "0"),
+            FtpMode::Passive => line("FtpPasvMode", "1"),
+        }
         line("LocalDirectory", &p.local_root);
         if p.protocol == Protocol::S3 {
             line("RemoteDirectory", &format!("/{}/{}", p.s3.bucket, p.remote_root.trim_matches('/')));

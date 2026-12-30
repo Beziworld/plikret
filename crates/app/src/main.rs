@@ -5,22 +5,29 @@
 mod commands;
 mod compare;
 mod dialogs;
+mod editing;
+mod editors;
 mod engine;
 mod files;
 mod frame;
 mod icons;
+mod network;
+mod paint;
 mod plans;
 mod projects;
+mod screen;
 #[cfg(feature = "screenshots")]
 mod screenshots;
 mod settings;
 mod sidebar;
 mod sites;
+mod terminal;
 mod theme;
 mod transfers;
 mod tray;
 mod updates;
 mod widgets;
+mod window;
 
 use std::fs::{File, TryLockError};
 use std::panic::AssertUnwindSafe;
@@ -31,11 +38,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
+use egui::epaint::StrokeKind;
+use egui::{
     self, Align, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, Panel, PointerButton, Rect, RichText, Sense,
     Stroke, TextureHandle, Theme, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
-use eframe::epaint::StrokeKind;
 use plikret_core::i18n::{self, LANGUAGE, Language};
 use plikret_core::location::DataDir;
 use plikret_core::model::{Location, Profile, TransferState};
@@ -44,12 +51,13 @@ use plikret_core::store::Store;
 use plikret_core::system::{self, HIDDEN, Signal};
 use plikret_core::text::printable;
 use plikret_core::{Error, Result, msg, t};
-use plikret_net::local;
 use plikret_net::update::SELF_TEST;
+use plikret_net::{drafts, local};
 use uuid::Uuid;
 
 use crate::commands::{Chosen, Do, Search};
 use crate::dialogs::{Confirmed, Dialog};
+use crate::editing::{Deed, Editing};
 use crate::engine::{Command, Engine, Event, Side, is_empty};
 use crate::files::Around;
 use crate::icons::Icon;
@@ -58,6 +66,7 @@ use crate::projects::Projects;
 use crate::settings::Settings;
 use crate::sidebar::{Lists, Sidebar};
 use crate::sites::Sites;
+use crate::terminal::Terminals;
 use crate::theme::palette;
 use crate::transfers::{TABS, Transfers};
 use crate::tray::{Tray, Wish};
@@ -67,6 +76,11 @@ use crate::widgets::{Kind, Tone, divider, icon, icon_button, icon_text, toggle_i
 const TOAST: Duration = Duration::from_secs(5);
 /// How often plans of other programs are looked for.
 const WATCH: Duration = Duration::from_secs(3);
+/// How often servers are told that their tabs are still open. FTP servers may
+/// close a silent session after half a minute.
+const KEEP_ALIVE: Duration = Duration::from_secs(20);
+/// Least height of the lower part in which a terminal is comfortable.
+const TERMINAL_HEIGHT: f32 = 320.0;
 
 /// Result of an interaction, carried out after the frame was drawn.
 pub enum Action {
@@ -79,6 +93,18 @@ pub enum Action {
     /// Copies the selection of a panel to the other one.
     Transfer(Side),
     Activate(Side),
+    /// Opens a place next to the current tab.
+    NewTab(Side, Location),
+    ShowTab(Side, usize),
+    CloseTab(Side, usize),
+    /// Opens a file in the editor.
+    Edit(Location, String),
+    ChooseEditor(String, bool),
+    /// Gives the keyboard back to the terminal.
+    FocusTerminal,
+    Draft(Uuid, Deed),
+    /// A host became trusted, or the vault was unlocked when there is none.
+    Settled(Option<String>, Option<Command>),
     /// Opens a directory below the shown one.
     Enter(Side, String),
     /// Goes up by the given number of directories.
@@ -149,6 +175,10 @@ impl View {
 
 const ARRANGEMENT: &str = "window-arrangement";
 const BOOKMARKS: &str = "bookmarks";
+const TABS_KEY: &str = "tabs";
+
+/// Places of the tabs and the number of the visible one, for both sides.
+type Places = [(Vec<Location>, usize); 2];
 
 /// Parts of the window chosen by the user.
 #[derive(Clone, Copy, PartialEq)]
@@ -196,7 +226,10 @@ pub struct App {
     pub engine: Engine,
     inbox: Receiver<Event>,
     pub view: View,
-    pub panels: [files::Panel; 2],
+    pub panels: [files::Tabs; 2],
+    places: Places,
+    pub editing: Editing,
+    kept: Instant,
     active: Side,
     pub dialogs: Vec<Dialog>,
     toasts: Vec<(Instant, String, Tone)>,
@@ -204,6 +237,7 @@ pub struct App {
     sites: Sites,
     pub projects: Projects,
     pub transfers: Transfers,
+    pub terminals: Terminals,
     sidebar: Sidebar,
     pub search: Search,
     bookmarks: Vec<(String, Location)>,
@@ -239,6 +273,8 @@ impl App {
         ctx.set_theme(settings.preference());
         let arrangement = Arrangement::load(&engine.store)?;
         let bookmarks = engine.store.setting(BOOKMARKS)?.unwrap_or_default();
+        let places: Places = engine.store.setting(TABS_KEY)?.unwrap_or_default();
+        let editing = Editing::load(&engine)?;
         let (wish, wishes) = channel();
         let (sender, waker, ending) = (wish.clone(), ctx.clone(), exit.clone());
         system::listen(engine.data.root(), move |signal| {
@@ -253,7 +289,10 @@ impl App {
             engine,
             inbox,
             view: View::Files,
-            panels: [files::Panel::new(0), files::Panel::new(1)],
+            panels: [files::Tabs::new(0), files::Tabs::new(1)],
+            places: Places::default(),
+            editing,
+            kept: Instant::now(),
             active: 0,
             dialogs: Vec::new(),
             toasts: Vec::new(),
@@ -261,6 +300,7 @@ impl App {
             sites: Sites::default(),
             projects: Projects::default(),
             transfers: Transfers::default(),
+            terminals: Terminals::default(),
             sidebar: Sidebar::default(),
             search: Search::default(),
             bookmarks,
@@ -284,7 +324,14 @@ impl App {
             script: screenshots::Script::from_arguments(),
         };
         app.reload();
-        app.act(vec![Action::Open(0, None), Action::Open(1, None)], ctx);
+        for (tabs, (mut places, current)) in app.panels.iter_mut().zip(places) {
+            let known = |id: Uuid| app.profiles.iter().any(|p| p.id == id);
+            places.retain(|p| p.profile.is_none_or(known));
+            if places.is_empty() {
+                places.push(Location { profile: None, path: String::new() });
+            }
+            tabs.restore(places, current);
+        }
         if app.profiles.is_empty() {
             app.view = View::Sites;
         }
@@ -308,14 +355,23 @@ impl App {
         let mut actions = Vec::new();
         while let Ok(event) = self.inbox.try_recv() {
             match event {
-                Event::Listed { side, number, path, entries } => self.panels[side].listed(number, path, entries),
-                Event::Planned { plan, after, ask } => {
-                    if is_empty(&plan) && matches!(after, engine::After::Nothing) {
+                Event::Listed { number, path, mut entries } => {
+                    for tabs in &mut self.panels {
+                        tabs.listed(number, &path, &mut entries);
+                    }
+                }
+                Event::Planned { plan, decisions, after, ask } => {
+                    if let engine::After::Sent { draft, .. } = &after {
+                        self.editing.waits(draft.id);
+                        // A newer version of the file replaces the question about the older one.
+                        self.dialogs.retain(|d| !matches!(d, Dialog::Review(r) if r.draft() == Some(draft.id)));
+                    }
+                    if is_empty(&plan) && !matches!(after, engine::After::Clear { .. }) {
                         actions.push(Action::Toast(t!("app.nothing_to_do"), Tone::Info));
                         continue;
                     }
                     let after_copy = after.clone();
-                    match Review::new(&self.engine, plan, after) {
+                    match Review::new(&self.engine, plan, decisions, after) {
                         // Only empty directories and links were chosen, so there is no file to protect.
                         Ok(review) if review.has_no_actions() => {
                             if let engine::After::Clear { root, names } = after_copy {
@@ -323,15 +379,33 @@ impl App {
                                 actions.push(Action::ask(Dialog::confirm(text, None, Confirmed::Clear(root, names))));
                             }
                         }
-                        Ok(review) if !ask && review.is_harmless() => match review.approve(&self.engine) {
-                            Ok(command) => actions.extend(command.map(Action::Send)),
-                            Err(e) => actions.push(Action::ask(Dialog::problem(e.message().to_string()))),
-                        },
-                        Ok(review) => self.dialogs.push(Dialog::Review(Box::new(review))),
+                        Ok(review) if review.is_settled() || (!ask && review.is_harmless()) => {
+                            match review.approve(&self.engine) {
+                                Ok(command) => actions.extend(command.map(Action::Send)),
+                                Err(e) => actions.push(Action::ask(Dialog::problem(e.message().to_string()))),
+                            }
+                        }
+                        Ok(review)
+                            if review.draft().is_some() && self.editing.automatic && review.is_plain_replacement() =>
+                        {
+                            match review.approve(&self.engine) {
+                                Ok(command) => actions.extend(command.map(Action::Send)),
+                                Err(e) => actions.push(Action::ask(Dialog::problem(e.message().to_string()))),
+                            }
+                        }
+                        Ok(review) => {
+                            if review.draft().is_some() {
+                                let kind = egui::UserAttentionType::Informational;
+                                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(kind));
+                            }
+                            self.dialogs.push(Dialog::Review(Box::new(review)));
+                        }
                         Err(e) => actions.push(Action::ask(Dialog::problem(e.message().to_string()))),
                     }
                 }
-                Event::Executed(done) => {
+                Event::Executed(done, draft) => {
+                    let changed = [done.source.profile, done.target.profile];
+                    draft.into_iter().for_each(|d| self.editing.sent(d));
                     let stopped = |s| matches!(s, TransferState::Paused | TransferState::Cancelled);
                     let expected = !done.items.is_empty()
                         && done.items.iter().all(|i| i.state == TransferState::Done || stopped(i.state));
@@ -340,36 +414,68 @@ impl App {
                     } else if expected {
                         actions.push(Action::Toast(t!("app.stopped"), Tone::Warn));
                     } else {
-                        actions.push(Action::ask(Dialog::Report(done)));
+                        actions.push(Action::ask(Dialog::Report(*done)));
                     }
-                    for panel in &mut self.panels {
-                        actions.push(Action::Send(panel.refresh()));
-                    }
+                    let panels = self.panels.iter_mut().flat_map(|t| t.all());
+                    panels.filter(|p| changed.contains(&p.place.profile)).for_each(files::Panel::outdate);
                     actions.push(Action::Reload);
                 }
                 Event::Changed(place) => {
-                    for panel in self.panels.iter_mut().filter(|p| p.place == place) {
-                        actions.push(Action::Send(panel.refresh()));
-                    }
+                    let panels = self.panels.iter_mut().flat_map(|t| t.all());
+                    panels.filter(|p| p.place == place).for_each(files::Panel::outdate);
                     actions.push(Action::Reload);
+                }
+                Event::Fetched(draft) => {
+                    self.transfers.tab = transfers::Tab::Edited;
+                    match drafts::obstacle(&self.engine.hub, &draft.place, &draft.name) {
+                        Ok(Some(reason)) => {
+                            let text = t!("app.edited_view_only", reason = reason);
+                            actions.push(Action::Toast(text, Tone::Warn));
+                        }
+                        Ok(None) => {}
+                        Err(e) => actions.push(Action::Toast(e.message().to_string(), Tone::Warn)),
+                    }
+                    actions.push(Action::check(self.editing.fetched(&self.engine, draft)));
+                }
+                Event::Unchanged(draft) => self.editing.sent(draft),
+                Event::Theirs(id, path) => {
+                    actions.push(Action::check(self.editing.compare(&self.engine, id, &path)));
+                }
+                Event::Shell(place, session) => {
+                    if let Some(profile) = self.profiles.iter().find(|p| Some(p.id) == place.profile) {
+                        self.terminals.add(&self.engine, profile, &place.path, session);
+                        self.show_terminal();
+                    }
                 }
                 Event::Connected(name) => actions.push(Action::Toast(t!("cli.connected", name), Tone::Ok)),
                 Event::Failed { error: Error::Cancelled, command } => {
-                    if let Command::List { side, number, .. } = command {
-                        self.panels[side].failed(number, Error::Cancelled.message().to_string());
+                    let text = Error::Cancelled.message().to_string();
+                    match command {
+                        Command::List { number, .. } => self.panels.iter_mut().for_each(|t| t.failed(number, &text)),
+                        Command::Publish { draft } => self.editing.failed(draft.id, text),
+                        _ => {}
                     }
                 }
                 Event::Failed { command, error } => {
-                    if let Command::List { side, number, .. } = &command {
-                        self.panels[*side].failed(*number, error.message().to_string());
+                    let text = error.message().to_string();
+                    if let Command::Publish { draft } = &command {
+                        self.editing.failed(draft.id, text.clone());
+                    }
+                    let listing = matches!(command, Command::List { .. });
+                    if let Command::List { number, .. } = &command {
+                        self.panels.iter_mut().for_each(|t| t.failed(*number, &text));
                         let question =
                             matches!(error, Error::UnknownHost { .. } | Error::HostChanged { .. } | Error::VaultLocked);
                         if !question {
                             continue;
                         }
                     }
-                    // Two panels may ask about the same server at once.
-                    actions.push(Action::ask(Dialog::for_error(command, error)));
+                    let dialog = Dialog::for_error(command, error);
+                    // Two tabs may ask about the same server; one answer reads both again.
+                    if listing && self.dialogs.iter().any(|d| d.is_same_question(&dialog)) {
+                        continue;
+                    }
+                    self.dialogs.push(dialog);
                     actions.push(Action::Reload);
                 }
                 Event::Asked { title, questions, answer } => {
@@ -434,6 +540,47 @@ impl App {
                     self.engine.send(Command::Copy { source, target, names, ask: false });
                 }
                 Action::Activate(side) => self.active = side,
+                Action::NewTab(side, place) => {
+                    self.panels[side].add();
+                    self.go(side, place);
+                }
+                Action::ShowTab(side, index) => {
+                    self.panels[side].show_tab(index);
+                    self.active = side;
+                }
+                Action::CloseTab(side, index) => self.close_tab(side, index),
+                Action::Edit(place, name) => {
+                    if !self.editing.is_ready() {
+                        let program = editors::choices("").into_iter().next().map(|(p, _)| p).unwrap_or_default();
+                        let automatic = self.editing.automatic;
+                        // Several files need only one answer; the rest can be opened again.
+                        if !self.dialogs.iter().any(|d| matches!(d, Dialog::Editor { .. })) {
+                            self.dialogs.push(Dialog::Editor { place, name, program, automatic });
+                        }
+                        continue;
+                    }
+                    match self.editing.open(&self.engine, place, name) {
+                        Ok(command) => command.into_iter().for_each(|c| self.engine.send(c)),
+                        Err(e) => self.dialogs.push(Dialog::problem(e.message().to_string())),
+                    }
+                }
+                Action::FocusTerminal => self.terminals.focus(),
+                Action::ChooseEditor(program, automatic) => {
+                    (self.editing.editor, self.editing.automatic) = (program, automatic);
+                    if let Err(e) = self.editing.save(&self.engine) {
+                        self.dialogs.push(Dialog::problem(e.message().to_string()));
+                    }
+                }
+                Action::Draft(id, Deed::Discard) if self.editing.is_unsent(id) => {
+                    let text = t!("app.edited_discard_question", name = self.editing.name(id));
+                    self.dialogs.push(Dialog::confirm(text, None, Confirmed::DiscardDraft(id)));
+                }
+                Action::Draft(id, deed) => {
+                    if let Err(e) = self.editing.deed(&self.engine, id, deed) {
+                        self.dialogs.push(Dialog::problem(e.message().to_string()));
+                    }
+                }
+                Action::Settled(host, retry) => self.settled(host.as_deref(), retry),
                 Action::Toast(text, tone) => self.toasts.push((Instant::now(), text, tone)),
                 Action::Reload => self.reload(),
                 Action::Moved(text) => {
@@ -449,7 +596,13 @@ impl App {
     fn open(&mut self, side: Side, profile: Option<Uuid>) {
         let site = profile.and_then(|id| self.profiles.iter().find(|p| p.id == id));
         let (path, other) = site.map_or_else(Default::default, |p| (p.remote_root.clone(), p.local_root.clone()));
-        self.visit(side, Location { profile, path });
+        // An open server keeps its tab, its directory and its connection.
+        if self.panels[side].find(profile) && !self.panels[side].is_untouched() {
+            self.show_side(side);
+            return;
+        }
+        self.panels[side].add();
+        self.go(side, Location { profile, path });
         // The local directory of the profile appears on the other side.
         if !other.is_empty() && self.panels[1 - side].place.profile.is_none() {
             let path = local::from_native(&PathBuf::from(other));
@@ -458,11 +611,87 @@ impl App {
         }
     }
 
-    fn visit(&mut self, side: Side, place: Location) {
-        let command = self.panels[side].open(place);
-        self.engine.send(command);
+    /// Server and directory for a new terminal; the active panel comes first.
+    fn offer(&self) -> Option<(&Profile, &Location)> {
+        [self.active, 1 - self.active].into_iter().find_map(|side| {
+            let place = &self.panels[side].place;
+            let profile = self.profiles.iter().find(|p| Some(p.id) == place.profile)?;
+            terminal::is_possible(profile).then_some((profile, place))
+        })
+    }
+
+    fn show_terminal(&mut self) {
+        self.view = View::Files;
+        self.transfers.tab = transfers::Tab::Terminal;
+        self.arrangement.dock = true;
+        self.arrangement.dock_height = self.arrangement.dock_height.max(TERMINAL_HEIGHT);
+    }
+
+    fn shell(&mut self) {
+        let offer = self.offer().map(|(profile, place)| (profile.id, place.clone()));
+        let found = match &offer {
+            Some((id, _)) => self.terminals.find(*id),
+            None => self.terminals.count() > 0,
+        };
+        self.show_terminal();
+        if found {
+            self.terminals.focus();
+        } else if let Some((_, place)) = offer {
+            self.engine.send(Command::Shell { place });
+        }
+    }
+
+    fn show_side(&mut self, side: Side) {
         self.active = side;
         self.view = View::Files;
+    }
+
+    /// Opens a place in the tab of its computer, or in a new one.
+    fn visit(&mut self, side: Side, place: Location) {
+        if !self.panels[side].find(place.profile) {
+            self.panels[side].add();
+        }
+        self.go(side, place);
+    }
+
+    /// Continues after a question was answered: sends the interrupted commands
+    /// and reads every tab that could not be read before.
+    fn settled(&mut self, host: Option<&str>, retry: Option<Command>) {
+        let mut waiting: Vec<_> = retry.into_iter().collect();
+        for dialog in std::mem::take(&mut self.dialogs) {
+            let same = match (&dialog, host) {
+                (Dialog::Trust { host, .. }, Some(trusted)) => host == trusted,
+                (Dialog::Unlock { .. }, None) => true,
+                _ => false,
+            };
+            if same {
+                waiting.extend(dialog.retry());
+            } else {
+                self.dialogs.push(dialog);
+            }
+        }
+        for command in waiting.into_iter().filter(|c| !matches!(c, Command::List { .. })) {
+            self.engine.send(command);
+        }
+        let panels = self.panels.iter_mut().flat_map(|t| t.all());
+        panels.filter(|p| p.has_problem()).for_each(files::Panel::outdate);
+    }
+
+    fn close_tab(&mut self, side: Side, index: usize) {
+        let before: Vec<_> = self.panels[side].profiles().collect();
+        self.panels[side].close(index);
+        let left: Vec<_> = self.panels.iter().flat_map(|t| t.profiles()).collect();
+        // The server gets its session back as soon as nobody looks at it.
+        for id in before.into_iter().filter(|id| !left.contains(id)) {
+            self.engine.hub.close(id);
+        }
+    }
+
+    /// Shows a place in the current tab.
+    fn go(&mut self, side: Side, place: Location) {
+        let command = self.panels[side].open(place);
+        self.engine.send(command);
+        self.show_side(side);
     }
 
     fn enter(&mut self, side: Side, name: &str) {
@@ -470,7 +699,7 @@ impl App {
         for (panel, wanted) in [(1 - side, follows == Some(true)), (side, true)] {
             let place = &self.panels[panel].place;
             if let (true, Ok(path)) = (wanted, paths::join(&place.path, name)) {
-                self.visit(panel, Location { path, ..place.clone() });
+                self.go(panel, Location { path, ..place.clone() });
             }
         }
         if follows == Some(false) {
@@ -493,11 +722,11 @@ impl App {
         let Some(place) = above(&self.panels[side].place) else { return };
         if self.arrangement.link {
             match above(&self.panels[1 - side].place) {
-                Some(other) => self.visit(1 - side, other),
+                Some(other) => self.go(1 - side, other),
                 None => self.unlink(),
             }
         }
-        self.visit(side, place);
+        self.go(side, place);
     }
 
     /// Ends the common navigation, because the directories stopped matching.
@@ -536,7 +765,6 @@ impl App {
 
     fn run(&mut self, command: Do, ctx: &egui::Context) {
         let mut actions = Vec::new();
-        let layout = &mut self.arrangement;
         match command {
             Do::Show(view) => {
                 self.view = view;
@@ -562,7 +790,7 @@ impl App {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            Do::Restart if self.engine.is_working() => {
+            Do::Restart if self.is_working() => {
                 self.reveal(ctx);
                 self.dialogs.push(Dialog::confirm(t!("app.restart_question"), None, Confirmed::Restart));
             }
@@ -574,8 +802,9 @@ impl App {
             Do::Pause | Do::Resume | Do::Clear => {
                 actions.push(Action::check(self.transfers.command(&self.engine, command)));
             }
-            Do::Sidebar => layout.sidebar = !layout.sidebar,
-            Do::Dock => layout.dock = !layout.dock,
+            Do::Sidebar => self.arrangement.sidebar = !self.arrangement.sidebar,
+            Do::Dock => self.arrangement.dock = !self.arrangement.dock,
+            Do::Type(mode) => actions.push(Action::check(self.settings.network.set_type(mode, &self.engine))),
             Do::Theme => {
                 let theme = if ctx.theme() == Theme::Dark { "light" } else { "dark" };
                 actions.push(Action::check(self.settings.set_theme(theme, &self.engine)));
@@ -590,6 +819,7 @@ impl App {
                     actions.push(Action::Toast(t!("app.lock_needs_password"), Tone::Info));
                 }
             }
+            Do::Shell => self.shell(),
             Do::Keys => self.dialogs.push(Dialog::Keys),
             Do::About => self.dialogs.push(Dialog::About),
             // The remaining commands concern files, so the panels have to be visible first.
@@ -599,19 +829,19 @@ impl App {
             Do::Up => self.ascend(self.active, 1),
             Do::Bookmark => self.bookmark(),
             Do::Compare => {
-                layout.compare = !layout.compare;
+                self.arrangement.compare = !self.arrangement.compare;
                 self.compared = None;
             }
             Do::Differences => {
-                layout.differences = !(layout.compare && layout.differences);
-                layout.compare = true;
+                self.arrangement.differences = !(self.arrangement.compare && self.arrangement.differences);
+                self.arrangement.compare = true;
                 self.compared = None;
             }
-            Do::Link => layout.link = !layout.link,
+            Do::NextTab | Do::PreviousTab => self.panels[self.active].step(command == Do::NextTab),
+            Do::CloseTab => self.close_tab(self.active, self.panels[self.active].current()),
+            Do::Link => self.arrangement.link = !self.arrangement.link,
             Do::Swap => {
-                for command in files::swap(&mut self.panels) {
-                    self.engine.send(command);
-                }
+                files::swap(&mut self.panels);
                 self.active = 1 - self.active;
             }
             Do::Sync => {
@@ -634,7 +864,7 @@ impl App {
         let Arrangement { compare, differences, .. } = self.arrangement;
         let [left, right] = &mut self.panels;
         if !compare {
-            if self.compared.take().is_some() || left.is_compared() {
+            if self.compared.take().is_some() || left.is_compared() || right.is_compared() {
                 left.set_states(None, false);
                 right.set_states(None, false);
             }
@@ -661,12 +891,8 @@ impl App {
                 store.delete_profile(id)?;
                 self.engine.vault().remove(&secret)?;
                 self.sites.close_form();
-                for side in 0..2 {
-                    if self.panels[side].place.profile == Some(id) {
-                        let command = self.panels[side].open(Location { profile: None, path: String::new() });
-                        self.engine.send(command);
-                    }
-                }
+                self.panels.iter_mut().for_each(|t| t.close_profile(id));
+                self.engine.hub.close(id);
             }
             Confirmed::DeleteProject(id) => store.delete_project(id)?,
             Confirmed::ForgetHost(host) => {
@@ -680,6 +906,8 @@ impl App {
             }
             Confirmed::Agent(id, access) => store.set_agent_access(id, access)?,
             Confirmed::Clear(root, names) => self.engine.send(Command::Clear { root, names }),
+            Confirmed::DiscardDraft(id) => self.editing.deed(&self.engine, id, Deed::Discard)?,
+            Confirmed::Paste(id, text) => self.terminals.paste(id, &text),
             Confirmed::Quit => self.quit(ctx),
             Confirmed::Restart => self.restart(ctx),
         }
@@ -706,6 +934,11 @@ impl App {
         }
     }
 
+    /// Whether closing the program would interrupt something.
+    fn is_working(&self) -> bool {
+        self.engine.is_working() || self.terminals.is_working()
+    }
+
     fn quit(&mut self, ctx: &egui::Context) {
         self.closing = true;
         self.engine.stop();
@@ -727,11 +960,6 @@ impl App {
     fn reveal(&mut self, ctx: &egui::Context) {
         if self.hidden {
             self.hidden = false;
-            // A window started in the background waits outside the screen.
-            if self.exit.outside.swap(false, Ordering::SeqCst) {
-                let command = ViewportCommand::center_on_screen(ctx);
-                ctx.send_viewport_cmd(command.unwrap_or(ViewportCommand::OuterPosition(pos2(80.0, 60.0))));
-            }
             self.exit.hidden.store(false, Ordering::SeqCst);
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         }
@@ -767,7 +995,7 @@ impl App {
                 Wish::Show => self.reveal(ctx),
                 Wish::Quit => self.quit(ctx),
                 Wish::Do(command) => {
-                    let question = command == Do::Quit && self.engine.is_working();
+                    let question = command == Do::Quit && self.is_working();
                     if command == Do::Update || question {
                         self.reveal(ctx);
                     }
@@ -783,7 +1011,7 @@ impl App {
         updates.tick(&self.engine);
         if matches!(updates.state(), updates::State::Installed) && !self.closing {
             self.restart(ctx);
-        } else if self.hidden && updates.is_automatic() && !self.engine.is_working() && self.dialogs.is_empty() {
+        } else if self.hidden && updates.is_automatic() && !self.is_working() && self.dialogs.is_empty() {
             self.settings.updates.install(&self.engine);
         }
     }
@@ -792,6 +1020,8 @@ impl App {
     fn work(&mut self, ctx: &egui::Context) {
         let questions = self.dialogs.len();
         self.receive(ctx);
+        self.editing.watch(&self.engine);
+        self.keep_alive();
         self.wishes(ctx);
         self.guard(ctx);
         self.transfers.update(&self.engine);
@@ -803,6 +1033,20 @@ impl App {
         }
         if self.engine.is_working() {
             ctx.request_repaint_after(Duration::from_millis(if self.hidden { 1000 } else { 200 }));
+        }
+    }
+
+    /// Keeps the connections of open tabs while the window is in use.
+    fn keep_alive(&mut self) {
+        if self.hidden || self.kept.elapsed() < KEEP_ALIVE {
+            return;
+        }
+        self.kept = Instant::now();
+        let open: Vec<_> = self.panels.iter().flat_map(|t| t.profiles()).collect();
+        let open: Vec<_> = self.profiles.iter().filter(|p| open.contains(&p.id)).cloned().collect();
+        if !open.is_empty() {
+            let hub = self.engine.hub.clone();
+            self.engine.spawn(async move { hub.keep_alive(&open).await });
         }
     }
 
@@ -834,13 +1078,13 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             }
         }
-        ctx.request_repaint_after(WATCH);
+        ctx.request_repaint_after(if self.editing.count() > 0 { editing::WATCH } else { WATCH });
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             let quitting = std::mem::take(&mut self.quitting);
             if self.tray.is_some() && !quitting {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide(ctx);
-            } else if self.engine.is_working() {
+            } else if self.is_working() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.dialogs.push(Dialog::confirm(t!("app.quit_question"), None, Confirmed::Quit));
             } else {
@@ -869,6 +1113,11 @@ impl App {
                 Some(Chosen::Place(place)) => actions.push(Action::Visit(place)),
                 None => {}
             }
+        } else if self.terminals.has_focus(&ctx) {
+            // Everything else belongs to the program on the server.
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Backtick)) {
+                ctx.memory_mut(|m| m.stop_text_input());
+            }
         } else {
             let free = self.view == View::Files && ctx.memory(|m| m.focused().is_none());
             actions.extend(Do::pressed(&ctx, free).map(Action::Do));
@@ -887,6 +1136,13 @@ impl App {
 
     /// Saves the arrangement once the user stops changing it.
     fn remember(&mut self, ctx: &egui::Context) {
+        let places = [0, 1].map(|side: Side| (self.panels[side].places(), self.panels[side].current()));
+        if places != self.places {
+            self.places = places;
+            if let Err(e) = self.engine.store.set_setting(TABS_KEY, &self.places) {
+                self.toasts.push((Instant::now(), e.message().to_string(), Tone::Warn));
+            }
+        }
         if self.arrangement != self.saved && !ctx.input(|i| i.pointer.any_down()) {
             self.saved = self.arrangement;
             if let Err(e) = self.arrangement.save(&self.engine.store) {
@@ -900,7 +1156,9 @@ impl App {
         let area = ui.max_rect();
         let plain = |fill| Frame::new().fill(fill);
         Panel::top("title").exact_size(frame::TITLE).show_separator_line(false).frame(plain(p.top)).show(ui, |ui| {
-            actions.extend(frame::title_bar(ui, self.logo.as_ref()).map(Action::Do));
+            actions.extend(
+                frame::title_bar(ui, self.logo.as_ref(), self.settings.network.transfer_type()).map(Action::Do),
+            );
         });
         let bar = plain(p.top).inner_margin(Margin::symmetric(14, 0));
         Panel::bottom("status").exact_size(29.0).show_separator_line(false).frame(bar).show(ui, |ui| {
@@ -947,7 +1205,7 @@ impl App {
                 View::Projects => self.projects.show(ui, &self.engine, &self.profiles, actions),
                 View::Consents => self.history.show_waiting(ui, &self.engine, actions),
                 View::History => self.history.show(ui, &self.engine, actions),
-                View::Settings => self.settings.show(ui, &self.engine, actions),
+                View::Settings => self.settings.show(ui, &mut self.editing, &self.engine, actions),
             }
         });
         // Without a system frame the edge has to be visible on a similar background.
@@ -1002,6 +1260,10 @@ impl App {
                 if icon_button(ui, command.icon(), 32.0, ready, &name).clicked() {
                     actions.push(Action::Do(command));
                 }
+            }
+            let shell = format!("{} ({})", Do::Shell.label(), Do::Shell.keys());
+            if icon_button(ui, Do::Shell.icon(), 32.0, self.offer().is_some(), &shell).clicked() {
+                actions.push(Action::Do(Do::Shell));
             }
             if toggle_icon(ui, Icon::Link2, 32.0, true, self.arrangement.link, &t!("app.link")).clicked() {
                 actions.push(Action::Do(Do::Link));
@@ -1074,8 +1336,15 @@ impl App {
                 actions.push(Action::Activate(side));
             }
             let mut part = ui.new_child(UiBuilder::new().id_salt(("panel", side)).max_rect(area));
-            let around =
-                Around { profiles: &self.profiles, active: self.active == side, bookmarked: self.is_bookmarked(side) };
+            if let Some(command) = self.panels[side].wanted() {
+                self.engine.send(command);
+            }
+            let around = Around {
+                profiles: &self.profiles,
+                active: self.active == side,
+                bookmarked: self.is_bookmarked(side),
+                edits: self.editing.double_click,
+            };
             self.panels[side].show(&mut part, &around, actions);
         }
 
@@ -1083,7 +1352,12 @@ impl App {
         ui.painter().rect_filled(dock, round, p.surface);
         let mut part = ui.new_child(UiBuilder::new().id_salt("dock").max_rect(dock.shrink(1.0)));
         part.set_clip_rect(dock.shrink(1.0));
-        self.transfers.show(&mut part, &self.engine, self.history.events(), open, actions);
+        let lists = (self.history.events(), &self.editing, self.profiles.as_slice());
+        let offer = self.offer().map(|(profile, place)| (profile.clone(), place.clone()));
+        let offer = offer.as_ref().map(|(profile, place)| (profile, place));
+        let free = self.dialogs.is_empty() && !self.search.open;
+        let sessions = (&mut self.terminals, offer, free);
+        self.transfers.show(&mut part, &self.engine, lists, sessions, open, actions);
         ui.painter().rect_stroke(dock, round, Stroke::new(1.0, p.line), StrokeKind::Inside);
     }
 
@@ -1121,12 +1395,13 @@ fn mark(ui: &Ui, grip: Rect, response: egui::Response, horizontal: bool) {
     ui.painter().rect_filled(handle, CornerRadius::same(2), if active { p.accent } else { p.line });
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+impl App {
+    /// Work that continues while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context) {
         self.work(ctx);
     }
 
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui) {
         self.show(ui);
         #[cfg(feature = "screenshots")]
         screenshots::step(self, ui.ctx());
@@ -1145,8 +1420,6 @@ struct Exit {
     restart: AtomicBool,
     /// The program works without a visible window.
     hidden: AtomicBool,
-    /// The window waits outside the screen until it is needed.
-    outside: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -1221,7 +1494,7 @@ fn main() -> ExitCode {
     // Without the icon a hidden window could not be opened again.
     let background = |s: &Store| s.setting(system::BACKGROUND).ok().flatten().unwrap_or(false);
     let hidden = has(HIDDEN) && background(&store);
-    let exit = Arc::new(Exit { hidden: hidden.into(), outside: hidden.into(), ..Exit::default() });
+    let exit = Arc::new(Exit { hidden: hidden.into(), ..Exit::default() });
     let started = Instant::now();
     let shared = (store.clone(), exit.clone());
     let result = std::panic::catch_unwind(AssertUnwindSafe(move || run(data, shared.0, shared.1, hidden)));
@@ -1236,7 +1509,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Err(e)) => {
-            refuse(&Error::Unsupported(e.to_string().into()));
+            refuse(&e);
             ExitCode::FAILURE
         }
         Err(_) => {
@@ -1260,7 +1533,7 @@ fn main() -> ExitCode {
     code
 }
 
-fn run(data: DataDir, store: Arc<Store>, exit: Arc<Exit>, hidden: bool) -> eframe::Result {
+fn run(data: DataDir, store: Arc<Store>, exit: Arc<Exit>, hidden: bool) -> Result<()> {
     let narrow = cfg!(feature = "screenshots") && std::env::var_os("PLIKRET_NARROW").is_some();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Plikret")
@@ -1269,19 +1542,10 @@ fn run(data: DataDir, store: Arc<Store>, exit: Arc<Exit>, hidden: bool) -> efram
         .with_decorations(false)
         .with_drag_and_drop(true);
     if hidden {
-        // The first frame always shows the window, so it is drawn outside the screen.
-        viewport = viewport.with_position([-32000.0, -32000.0]).with_active(false);
+        viewport = viewport.with_active(false);
     }
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
-        viewport = viewport.with_icon(icon);
+    if let Some((size, rgba)) = frame::picture(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(egui::IconData { rgba, width: size[0], height: size[1] });
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
-    let create: eframe::AppCreator<'_> = Box::new(move |cc| {
-        let app = App::new(&cc.egui_ctx, data, store, exit).map_err(|e| e.message().to_string())?;
-        if app.hidden {
-            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
-        Ok(Box::new(app))
-    });
-    eframe::run_native("Plikret", options, create)
+    window::run(viewport, move |ctx| App::new(ctx, data, store, exit))
 }

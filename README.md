@@ -1,78 +1,107 @@
+<div align="center">
+
+<img src="crates/app/assets/logo.png" width="96" alt="">
+
 # Plikret
 
-Klient SFTP, FTPS, FTP, WebDAV i S3 dla Windows. Działa lokalnie, bez konta i telemetrii. Interfejs po polsku i angielsku.
+**Klient SFTP, FTP, WebDAV i S3 dla Windows, który pokazuje plan, zanim zastąpi lub usunie pliki na serwerze.**
 
-*A local SFTP, FTPS, FTP, WebDAV and S3 client for Windows, in Polish and English. MIT licence.*
+[![Checks](https://github.com/Beziworld/plikret/actions/workflows/checks.yml/badge.svg)](https://github.com/Beziworld/plikret/actions/workflows/checks.yml)
+[![Licencja MIT](https://img.shields.io/badge/licencja-MIT-0e8a6d)](LICENSE)
+![Windows 10 i 11](https://img.shields.io/badge/Windows-10%20i%2011-3b6ea8)
+
+[Pobierz](https://github.com/Beziworld/plikret/releases/latest) &nbsp;·&nbsp; [Przewodnik](docs/pl/guide.md) &nbsp;·&nbsp; [Automatyzacja](docs/pl/automation.md) &nbsp;·&nbsp; [English](README.en.md)
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/window-light.pl.png">
+  <img src="docs/images/window-dark.pl.png" alt="Okno Plikreta po porównaniu katalogu lokalnego z serwerem testowym. Pod panelami lista pięciu wysłanych plików.">
+</picture>
+
+</div>
+
+Plikret służy do pracy z plikami na serwerach: przesyłania, porównywania, edycji i wdrożeń. Jest darmowy i otwarty, ma jedną wersję ze wszystkimi funkcjami. Nie wymaga konta i nie wysyła telemetrii, a profile i hasła trzyma we własnym katalogu.
+
+## Plan, zgoda, kopia
+
+<img src="docs/images/plan.pl.png" alt="Plan wysłania pięciu plików na serwer TEST: trzy nowe i dwa zastępowane, z wyborem działania przy każdym zastępowanym pliku.">
+
+Przed wysłaniem, wdrożeniem lub usunięciem Plikret porównuje obie strony. Gdy coś ma zostać zastąpione lub usunięte, pokazuje pełną listę zmian i czeka na zgodę. Same nowe pliki wysyła od razu, chyba że serwer jest oznaczony jako PROD.
+
+- Tuż przed zapisem sprawdza, czy ktoś w międzyczasie nie zmienił pliku na serwerze. Jeśli tak, zatrzymuje się i zgłasza konflikt.
+- Zastępowane i usuwane pliki zachowuje w kopii, z której przywrócisz je w historii.
+- Na serwerze oznaczonym jako PROD prosi o przepisanie nazwy profilu.
+
+## Funkcje
+
+| Obszar | Możliwości |
+|:--|:--|
+| **Protokoły** | SFTP, FTPS jawny i niejawny, FTP, WebDAV, S3 i zgodne magazyny |
+| **Logowanie** | hasło, klucz SSH, agent SSH, kod jednorazowy, przejście przez serwer pośredniczący |
+| **Praca z wieloma serwerami** | karta dla każdego połączenia, kopiowanie między serwerami bez zapisu na dysku |
+| **Transfery** | kilka plików naraz, wznawianie, limit prędkości, kontrola rozmiaru lub sumy SHA-256 |
+| **Synchronizacja** | porównanie paneli, aktualizacja, lustro, tryb dwustronny z wykrywaniem konfliktów |
+| **Projekty** | cele TEST i PROD z regułami ochrony, szablony dla Laravela, WordPressa i PrestaShop |
+| **Edycja** | plik z serwera otwarty w Twoim edytorze, zmiany odsyłane po zapisaniu |
+| **Sieć** | proxy HTTP, SOCKS 4, SOCKS 5 i FTP, tryb aktywny i pasywny, transfer ASCII i binarny |
+| **Przenoszenie profili** | import i eksport: FileZilla, WinSCP, OpenSSH, Cyberduck |
+| **Automatyzacja** | polecenie `plikret` z wynikiem JSON, serwer MCP dla Claude Code i innych agentów |
+
+### Terminal SSH obok plików
+
+``Ctrl+` `` otwiera powłokę w katalogu, który masz w panelu. Korzysta z nawiązanego już połączenia SFTP, więc nie logujesz się drugi raz.
+
+<img src="docs/images/terminal.pl.png" alt="Terminal SSH pod panelami plików, z listą plików w katalogu /srv/www/acme/shop.">
 
 ## Instalacja
 
-Pobierz z [wydań](https://github.com/Beziworld/plikret/releases/latest):
+Pobierz z [wydań](https://github.com/Beziworld/plikret/releases/latest) jeden z plików:
 
-- `Plikret-x.y.z-setup.exe`: instalator, bez uprawnień administratora. Pyta o katalog programu i danych, pracę w tle i aktualizacje.
-- `Plikret-x.y.z-windows-x86_64.zip`: wersja przenośna. Rozpakuj w dowolnym katalogu, w którym możesz zapisywać.
+| Plik | Dla kogo |
+|:--|:--|
+| `Plikret-x.y.z-setup.exe` | Instalator z wyborem katalogów, pracy w tle i aktualizacji |
+| `Plikret-x.y.z-windows-x86_64.zip` | Wersja przenośna, do rozpakowania w dowolnym katalogu z prawem zapisu |
 
-Pliki nie mają certyfikatu Authenticode, więc Windows SmartScreen może pokazać ostrzeżenie przy pierwszym uruchomieniu.
+Potrzebujesz 64-bitowego Windows 10 lub 11. Pliki nie mają jeszcze certyfikatu Authenticode, więc SmartScreen może wyświetlić ostrzeżenie. Instalację bez pytań opisuje [przewodnik](docs/pl/guide.md#instalacja-bez-pytań).
 
-Instalacja bez pytań:
+## Pierwsze połączenie
 
-```
-Plikret-x.y.z-setup.exe /VERYSILENT /DIR="D:\Plikret" /DATADIR="D:\Dane" /MODE=background /UPDATES=auto
-```
+1. Kliknij **Nowe połączenie** albo zaimportuj profile z FileZilli.
+2. Porównaj odcisk klucza z danymi od administratora serwera i zaakceptuj go.
+3. Przeciągnij pliki między panelami i zatwierdź plan.
 
-| Parametr | Wartości | Domyślnie |
-|---|---|---|
-| `/DATADIR` | katalog danych | `data` w katalogu programu |
-| `/MODE` | `window` (działa tylko przy otwartym oknie), `background` (działa dalej po zamknięciu okna), `autostart` (działa od zalogowania) | `window` |
-| `/UPDATES` | `auto`, `notify`, `off` | `auto` |
+Skróty klawiszowe, synchronizację i ustawienia sieci znajdziesz w [przewodniku](docs/pl/guide.md).
 
-Ponowna instalacja nie zmienia ustawień ani danych. Odinstalowanie pyta, czy usunąć dane; bez pytań zawsze je zostawia.
+## Bezpieczeństwo
 
-## Dane
+| Obszar | Rozwiązanie |
+|:--|:--|
+| Hasła | sejf XChaCha20-Poly1305, otwierany kontem Windows (DPAPI), hasłem głównym (Argon2id) lub oboma |
+| Serwery | nieznany klucz SSH lub certyfikat wymaga Twojej decyzji, zmieniony klucz blokuje połączenie |
+| Produkcja | FTP bez szyfrowania jest dla profili PROD zablokowany |
+| Aktualizacje | podpis Ed25519 i suma SHA-256, powrót do poprzedniej wersji, gdy nowa się nie uruchomi |
+| Agenci | dostęp tylko do wskazanych profili, bez haseł i terminala, zapis po zgodzie człowieka |
 
-Profile, sejf z hasłami, dziennik i kopie zapasowe leżą w jednym katalogu, domyślnie `data` obok programu. Program nie zapisuje niczego w AppData. W rejestrze powstaje tylko wpis instalatora oraz, na życzenie, wpis uruchamiania z Windows i zmienna PATH.
+Profile, sejf, dziennik i kopie leżą domyślnie w katalogu `data` obok programu. Plikret nie zapisuje niczego w AppData. Szczegóły i sposób zgłaszania luk: [SECURITY.md](SECURITY.md).
 
-Sejf jest związany z kontem Windows. Aby otworzyć go na innym komputerze, ustaw wcześniej hasło główne.
+## Zużycie pamięci
 
-## Praca w tle
+Plikret rysuje okno bez silnika przeglądarki i bez OpenGL.
 
-Plikret nie instaluje usługi Windows. Usługa działa na innym koncie i mogłaby otworzyć sejf tylko po osłabieniu jego ochrony. Zamiast niej program może działać dalej na Twoim koncie, z ikoną przy zegarze. Restart jest w menu, przy ikonie i w ustawieniach.
+| Puste okno, bez połączeń | Pamięć prywatna w RAM | Pamięć zarezerwowana | Zestaw roboczy |
+|:--|--:|--:|--:|
+| Plikret 0.1.0 | 6,7 MB | 8,4 MB | 26,4 MB |
+| FileZilla 3.72.1 | 11,6 MB | 16,9 MB | 50,7 MB |
 
-```
-plikret config set --background true --autostart true --updates auto
-```
+Pomiar z jednego komputera z Windows 11. Z otwartymi połączeniami i dużymi katalogami oba programy zużywają więcej, a tych stanów jeszcze nie porównaliśmy.
 
-## Aktualizacje
+## Stan projektu
 
-Program pobiera nowe wersje z wydań tego repozytorium i sprawdza podpis Ed25519 oraz sumę SHA-256. W trybie `auto` instaluje je, gdy okno jest zamknięte i nic nie jest przesyłane. Jeśli nowa wersja się nie uruchamia, wraca poprzednia.
+Wersja 0.1. Testy automatyczne działają na lokalnych serwerach SFTP, FTP, FTPS, WebDAV i S3. Zgodność z konkretnymi hostingami dopiero sprawdzamy. Jeśli coś nie działa z Twoim serwerem, [zgłoś to](https://github.com/Beziworld/plikret/issues), podając protokół i nazwę programu serwera, bez adresów i haseł.
 
-Z terminala: `plikret update` sprawdza, `plikret update --install` instaluje.
+Chcesz zbudować program albo coś w nim zmienić? Zacznij od [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Claude Code i inne agenty
+## Autor
 
-```
-claude mcp add plikret -- "D:\Plikret\plikret.exe" mcp
-```
+Plikret tworzy **Kamil Ćwiertnia**, Beziworld. Rozwój możesz wesprzeć [darowizną](https://suppi.pl/kamilcwiertnia).
 
-Agent widzi tylko profile, którym nadasz dostęp. Zmiany plików przygotowuje jako plan, a zatwierdza je człowiek w oknie programu albo poleceniem `plikret consent`. Agent z dostępem do interaktywnego terminala mógłby wpisać tę zgodę sam, dlatego nie dawaj mu go bez nadzoru.
-
-## Budowanie
-
-Wymagane: Rust i [Inno Setup 6](https://jrsoftware.org/isdl.php).
-
-```
-cargo test --workspace
-pwsh packaging/build.ps1
-```
-
-Wynik trafia do `dist`.
-
-### Wydanie
-
-1. Zmień `version` w `Cargo.toml` i dodaj `packaging/notes/<wersja>.pl.txt` oraz `.en.txt`.
-2. Wypchnij tag `v<wersja>`. Workflow `Release` buduje, podpisuje i publikuje pliki.
-
-Klucz podpisu to sekret `PLIKRET_SIGNING_KEY` w środowisku `release`. Klucz publiczny jest w `crates/net/update-keys.txt`. Bez klucza prywatnego nie da się wydać aktualizacji dla zainstalowanych kopii, więc trzymaj jego kopię poza komputerem.
-
-## Licencja
-
-MIT. Licencje użytych bibliotek są w pliku `THIRD-PARTY.txt` w każdym wydaniu.
+Kod jest dostępny na licencji [MIT](LICENSE). Licencje bibliotek zawiera plik `THIRD-PARTY.txt` dołączony do wydań.

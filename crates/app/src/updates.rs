@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use eframe::egui::{Hyperlink, ProgressBar, Ui};
+use egui::{Hyperlink, ProgressBar, Ui};
 use plikret_core::system::{UPDATES, Updates as Mode};
 use plikret_core::text::printable;
 use plikret_core::{Result, t};
+use plikret_net::proxy::Network;
 use plikret_net::update::{PAGE, Release, Updater};
 use tokio_util::sync::CancellationToken;
 
@@ -98,6 +99,17 @@ impl Updates {
         }
     }
 
+    /// Updater that uses the current proxy settings.
+    fn connected(&self, engine: &Engine) -> Option<Updater> {
+        match Network::load(&engine.store, &engine.vault()) {
+            Ok(network) => Some(self.updater.clone().through(network)),
+            Err(e) => {
+                *lock(&self.state) = State::Failed(e.message().to_string());
+                None
+            }
+        }
+    }
+
     pub fn check(&mut self, engine: &Engine) {
         if self.is_busy() {
             return;
@@ -107,7 +119,8 @@ impl Updates {
             *lock(&self.state) = State::Failed(e.message().to_string());
             return;
         }
-        let (updater, state, ctx) = (self.updater.clone(), self.state.clone(), engine.context());
+        let Some(updater) = self.connected(engine) else { return };
+        let (state, ctx) = (self.state.clone(), engine.context());
         let automatic = self.mode == Mode::Auto;
         *lock(&state) = State::Checking;
         engine.spawn(async move {
@@ -131,7 +144,8 @@ impl Updates {
     /// Downloads the found version when needed, and installs it.
     pub fn install(&self, engine: &Engine) {
         let Some(release) = self.waiting() else { return };
-        let (updater, state, ctx) = (self.updater.clone(), self.state.clone(), engine.context());
+        let Some(updater) = self.connected(engine) else { return };
+        let (state, ctx) = (self.state.clone(), engine.context());
         let downloaded = matches!(*lock(&state), State::Ready(_));
         *lock(&state) = if downloaded { State::Installing } else { State::Loading(release.clone(), 0.0) };
         engine.spawn(async move {
@@ -213,7 +227,7 @@ impl Updates {
     }
 }
 
-async fn load(updater: &Updater, state: &Mutex<State>, ctx: &eframe::egui::Context, release: Release) -> State {
+async fn load(updater: &Updater, state: &Mutex<State>, ctx: &egui::Context, release: Release) -> State {
     let shown = release.clone();
     let progress = |done: u64, total: u64| {
         #[allow(clippy::cast_precision_loss)]

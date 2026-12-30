@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use plikret_core::manner::{Existing, Manner};
 use plikret_core::model::{EntryKind, Location};
 use plikret_core::plan::Plan;
 use plikret_core::text::Document;
@@ -77,11 +78,22 @@ pub async fn transfer(session: &Session, args: &Transfer, direction: Direction) 
         let parent = if parent.ends_with(':') { format!("{parent}/") } else { parent.to_owned() };
         groups.entry((source.profile, parent)).or_default().push(name);
     }
-    let decisions = Decisions { replace: args.replace, skip_existing: args.skip_existing, verify: args.verify };
+    let mut manner = Manner::load(&session.store, target.profile.is_some())?;
+    if args.replace || args.skip_existing {
+        manner.existing = Existing::Ask;
+    } else if let Some(existing) = args.existing {
+        manner.existing = existing.into();
+    }
+    let decisions = Decisions {
+        replace: args.replace,
+        skip_existing: args.skip_existing,
+        chosen: manner.existing != Existing::Ask,
+        verify: args.verify,
+    };
     let mut code = 0;
     for ((profile, path), names) in groups {
         let source = Location { profile, path };
-        let plan = prepare(session, source, target.clone(), names).await?;
+        let plan = prepare(session, source, target.clone(), names, &manner).await?;
         if args.dry_run {
             session.console.result(&plans::plan_json(&plan)?, || plans::plan_text(&plan));
             continue;
@@ -98,11 +110,18 @@ pub async fn transfer(session: &Session, args: &Transfer, direction: Direction) 
 }
 
 /// Compares chosen entries with a directory they are to be copied to.
-pub async fn prepare(session: &Session, source: Location, target: Location, names: Vec<String>) -> Result<Plan> {
+pub async fn prepare(
+    session: &Session,
+    source: Location,
+    target: Location,
+    names: Vec<String>,
+    manner: &Manner,
+) -> Result<Plan> {
     let progress = |count: usize| session.console.progress(&t!("cli.comparing", count = count));
-    let plan = deploy::prepare_files(&session.hub, source, target, names, &session.cancel, &progress).await;
+    let prepared = deploy::prepare_copy(&session.hub, source, target, names, manner, &session.cancel, &progress).await;
     session.console.progress("");
-    plan
+    let (plan, decisions) = prepared?;
+    Ok(if decisions.is_empty() { plan } else { plan.with_decisions(&decisions) })
 }
 
 /// Reads a text file of limited size.

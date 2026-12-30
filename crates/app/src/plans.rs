@@ -1,15 +1,15 @@
 //! Review of a plan, plans waiting for a consent and the history.
 
-use std::collections::BTreeMap;
-
 use chrono::Utc;
-use eframe::egui::{self, Align, Layout, ScrollArea, Sense, Ui, vec2};
+use egui::{self, Align, Layout, ScrollArea, Sense, Ui, vec2};
+use plikret_core::manner::Existing;
 use plikret_core::model::{Deployment, Environment, Event, Profile, TransferState};
-use plikret_core::plan::{ActionKind, Mode, Plan};
+use plikret_core::plan::{ActionKind, Plan};
 use plikret_core::store::StoredPlan;
 use plikret_core::text::{printable, size};
 use plikret_core::{Error, Result, t};
-use plikret_net::deploy;
+use plikret_net::deploy::{self, Decisions};
+use uuid::Uuid;
 
 use crate::Action;
 use crate::dialogs::{Dialog, decide};
@@ -17,7 +17,9 @@ use crate::engine::{After, Command, Engine, ORIGIN};
 use crate::files::environment;
 use crate::theme::palette;
 use crate::transfers::journal;
-use crate::widgets::{Kind, Tone, arrow, badge, button, card, cell, field, hint, input, local_time, notice, title};
+use crate::widgets::{
+    Kind, Tone, arrow, badge, button, card, cell, choice, field, hint, input, local_time, notice, title,
+};
 
 const ROW: f32 = 30.0;
 /// Longest history kept in memory.
@@ -27,7 +29,9 @@ const EVENTS: usize = 500;
 pub struct Review {
     original: Plan,
     plan: Plan,
-    decisions: BTreeMap<String, ActionKind>,
+    decisions: Decisions,
+    /// Way of treating existing files, applied to all of them at once.
+    existing: Existing,
     after: After,
     changed: Vec<Profile>,
     typed: String,
@@ -38,13 +42,16 @@ pub struct Review {
 }
 
 impl Review {
-    pub fn new(engine: &Engine, plan: Plan, after: After) -> Result<Self> {
+    /// `decisions` were made by the settings and still can be changed.
+    pub fn new(engine: &Engine, original: Plan, decisions: Decisions, after: After) -> Result<Self> {
+        let plan = if decisions.is_empty() { original.clone() } else { original.with_decisions(&decisions) };
         let changed = deploy::changed_profiles(&engine.hub, &plan)?;
-        let rows = (0..plan.actions.len()).filter(|&i| plan.actions[i].kind != ActionKind::Skip).collect();
+        let rows = (0..original.actions.len()).filter(|&i| original.actions[i].kind != ActionKind::Skip).collect();
         Ok(Self {
-            original: plan.clone(),
+            original,
             plan,
-            decisions: BTreeMap::new(),
+            decisions,
+            existing: Existing::Ask,
             after,
             changed,
             typed: String::new(),
@@ -54,7 +61,7 @@ impl Review {
     }
 
     fn of_stored(engine: &Engine, stored: StoredPlan) -> Result<Self> {
-        let mut review = Self::new(engine, stored.plan, After::Nothing)?;
+        let mut review = Self::new(engine, stored.plan, Decisions::new(), After::Nothing)?;
         review.stored = Some((stored.origin, stored.digest));
         Ok(review)
     }
@@ -69,6 +76,28 @@ impl Review {
         s.conflicts + s.blocked == 0
             && !deploy::needs_consent(&self.plan, None)
             && !self.changed.iter().any(|p| deploy::needs_consent(&self.plan, Some(p)))
+    }
+
+    /// Whether the settings decided about every existing file, on servers that
+    /// do not need special care.
+    pub fn is_settled(&self) -> bool {
+        !self.decisions.is_empty()
+            && deploy::is_settled(&self.plan)
+            && self.changed.iter().all(|p| p.environment != Environment::Prod)
+    }
+
+    /// Whether an edited file replaces exactly the version it was made from, on
+    /// a server where this does not need special care.
+    pub fn is_plain_replacement(&self) -> bool {
+        let s = self.plan.summary();
+        s.conflicts + s.blocked + s.deletes == 0
+            && s.writes == 1
+            && self.changed.iter().all(|p| p.environment != Environment::Prod)
+    }
+
+    /// Edited file that this plan sends.
+    pub fn draft(&self) -> Option<Uuid> {
+        if let After::Sent { draft, .. } = &self.after { Some(draft.id) } else { None }
     }
 
     /// Records the consent and starts the execution.
@@ -98,6 +127,13 @@ impl Review {
         self.plan = self.original.with_decisions(&self.decisions);
     }
 
+    /// Applies one way of treating existing files to all of them.
+    fn apply_existing(&mut self) {
+        self.decisions =
+            self.original.actions.iter().filter_map(|a| Some((a.path.clone(), self.existing.decide(a)?))).collect();
+        self.plan = self.original.with_decisions(&self.decisions);
+    }
+
     pub fn show(&mut self, ui: &mut Ui, engine: &Engine, actions: &mut Vec<Action>) -> bool {
         title(ui, &printable(&self.plan.target_label));
         ui.horizontal(|ui| {
@@ -122,12 +158,15 @@ impl Review {
         });
         hint(ui, &format!("{}  →  {}", printable(&self.plan.source.path), printable(&self.plan.target.path)));
 
-        let choices = self
-            .original
-            .actions
-            .iter()
-            .any(|a| matches!(a.kind, ActionKind::Conflict | ActionKind::Blocked | ActionKind::Replace));
-        if choices && self.stored.is_none() {
+        let choices = self.original.actions.iter().any(|a| !a.choices(self.original.mode).is_empty());
+        let copied = self.original.actions.iter().any(|a| a.spare.is_some());
+        if copied && self.stored.is_none() {
+            let label = |e: Existing| if e == Existing::Ask { t!("app.existing_table") } else { e.label() };
+            let items = Existing::ALL.map(|e| (e, label(e)));
+            if choice(ui, &t!("app.existing_all"), &mut self.existing, &items) {
+                self.apply_existing();
+            }
+        } else if choices && self.stored.is_none() {
             ui.horizontal(|ui| {
                 if button(ui, &t!("app.replace_all"), Kind::Secondary).clicked() {
                     self.decide_all(ActionKind::Replace);
@@ -181,17 +220,9 @@ impl Review {
                     let (before, now) = (&self.original.actions[*row], &self.plan.actions[*row]);
                     ui.horizontal(|ui| {
                         ui.set_height(ROW);
-                        let open =
-                            matches!(before.kind, ActionKind::Conflict | ActionKind::Blocked | ActionKind::Replace);
-                        if open && self.stored.is_none() {
+                        let options = before.choices(self.original.mode);
+                        if !options.is_empty() && self.stored.is_none() {
                             let mut kind = now.kind;
-                            let mut options = vec![ActionKind::Skip];
-                            if before.kind != ActionKind::Blocked {
-                                options.insert(0, ActionKind::Replace);
-                            }
-                            if self.plan.mode == Mode::TwoWay && before.target.is_some() {
-                                options.insert(1, ActionKind::ReplaceBack);
-                            }
                             egui::ComboBox::from_id_salt(("decision", *row))
                                 .width(130.0)
                                 .icon(arrow)

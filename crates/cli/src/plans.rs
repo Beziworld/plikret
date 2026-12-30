@@ -27,6 +27,8 @@ const SHOWN: usize = 200;
 pub struct Decisions {
     pub replace: bool,
     pub skip_existing: bool,
+    /// The way of treating existing files was chosen before the comparison.
+    pub chosen: bool,
     pub verify: bool,
 }
 
@@ -134,7 +136,8 @@ pub async fn carry_out(session: &Session, plan: Plan, decisions: Decisions) -> R
         return Ok(0);
     }
     let digest = session.store.save_plan(&plan, "cli")?;
-    consent(session, &plan, &digest, decisions.replace)?;
+    let agreed = decisions.replace || (decisions.chosen && deploy::is_settled(&plan));
+    consent(session, &plan, &digest, agreed)?;
     execute(session, &plan, decisions.verify).await
 }
 
@@ -161,11 +164,11 @@ fn settle(session: &Session, plan: Plan, decisions: Decisions) -> Result<Plan> {
 }
 
 /// Records a consent for exactly this plan.
-fn consent(session: &Session, plan: &Plan, digest: &str, replace: bool) -> Result<()> {
+fn consent(session: &Session, plan: &Plan, digest: &str, agreed: bool) -> Result<()> {
     let profiles = deploy::changed_profiles(&session.hub, plan)?;
     let production = profiles.iter().find(|p| p.environment == Environment::Prod);
     let needed = profiles.iter().any(|p| deploy::needs_consent(plan, Some(p))) || deploy::needs_consent(plan, None);
-    let given = !needed || (replace && production.is_none() && plan.summary().deletes == 0);
+    let given = !needed || (agreed && production.is_none() && plan.summary().deletes == 0);
     if !given {
         if !session.console.interactive {
             session.console.note(plan_text(plan));

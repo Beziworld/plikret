@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, Align, Layout, RichText, ScrollArea, Ui};
+use egui::{self, Align, Layout, RichText, ScrollArea, Ui};
 use plikret_core::model::{Profile, Project, Target};
 use plikret_core::plan::Mode;
 use plikret_core::rules::Rule;

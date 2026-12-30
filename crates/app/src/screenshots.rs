@@ -1,0 +1,157 @@
+//! Pictures of the main views, available only with the feature `screenshots`.
+//!
+//! Usage: `plikret-app --screenshots <directory>`. The data directory and the
+//! local directory come from `PLIKRET_DATA` and `PLIKRET_DEMO`, so real
+//! profiles never appear in the pictures.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use eframe::egui::{Context, ThemePreference, ViewportCommand};
+use plikret_core::i18n::{self, Language};
+use plikret_core::model::{Environment, Location};
+use plikret_core::store::TrustedHost;
+use plikret_net::local;
+
+use crate::commands::Do;
+use crate::dialogs::Dialog;
+use crate::engine::Command;
+use crate::transfers::Tab;
+use crate::{Action, App, View};
+
+/// Frames drawn before a picture, so that directories and animations settle.
+const SETTLE: u32 = 60;
+
+type Setup = fn(&mut App, &Context);
+
+const STEPS: [(&str, Setup); 17] = [
+    ("01-files", |app, ctx| {
+        ctx.set_theme(ThemePreference::Dark);
+        app.view = View::Files;
+        let path = std::env::var_os("PLIKRET_DEMO").map(|d| local::from_native(&PathBuf::from(d))).unwrap_or_default();
+        let left = app.panels[0].open(Location { profile: None, path });
+        app.engine.send(left);
+        // Opened as by the user, so the panel starts in the directory of the profile.
+        let demo = app.profiles.iter().find(|p| p.environment == Environment::Test).map(|p| p.id);
+        app.act(vec![Action::Open(1, demo)], ctx);
+    }),
+    ("02-files-open", |app, _| {
+        // The demo server is generated for the pictures, so its key is trusted here.
+        for dialog in std::mem::take(&mut app.dialogs) {
+            if let Dialog::Trust { host, key, fingerprint, .. } = dialog {
+                let _ = app.engine.store.trust_host(&TrustedHost { host, key, fingerprint });
+            }
+        }
+        let right = app.panels[1].refresh();
+        app.engine.send(right);
+        app.reload();
+        app.panels[0].command(Do::SelectAll, &mut Vec::new());
+    }),
+    ("03-plan", |app, _| {
+        app.dialogs.clear();
+        let (source, target) = (app.panels[0].place.clone(), app.panels[1].place.clone());
+        // A large directory is opened only to measure memory.
+        if app.panels[0].all_names().len() > 1_000 {
+            return;
+        }
+        let inside = app.profiles.iter().any(|p| Some(p.id) == target.profile && p.remote_root == target.path);
+        if inside {
+            let names = app.panels[0].all_names();
+            app.engine.send(Command::Copy { source, target, names, ask: true });
+        }
+    }),
+    ("03-plan-done", |app, _| {
+        for dialog in std::mem::take(&mut app.dialogs) {
+            if let Dialog::Review(review) = dialog
+                && let Ok(Some(command)) = review.approve(&app.engine)
+            {
+                app.engine.send(command);
+            }
+        }
+    }),
+    ("04-compared", |app, ctx| {
+        app.dialogs.clear();
+        app.act(vec![Action::Do(Do::Compare), Action::Do(Do::Bookmark)], ctx);
+        app.transfers.tab = Tab::Finished;
+    }),
+    ("04-sync", |app, ctx| app.act(vec![Action::Do(Do::Sync)], ctx)),
+    ("04-search", |app, ctx| {
+        app.dialogs.clear();
+        app.act(vec![Action::Do(Do::Palette)], ctx);
+    }),
+    ("04-sites", |app, ctx| {
+        app.act(vec![Action::Do(Do::Palette)], ctx);
+        app.view = View::Sites;
+    }),
+    ("05-site", |app, _| {
+        if let Some(p) = app.profiles.iter().find(|p| p.environment == Environment::Test).cloned() {
+            app.sites.edit(p, &app.engine);
+        }
+    }),
+    ("06-projects", |app, _| {
+        app.view = View::Projects;
+        app.projects.select_first();
+    }),
+    ("07-consents", |app, _| app.view = View::Consents),
+    ("08-history", |app, _| app.view = View::History),
+    ("09-settings", |app, _| app.view = View::Settings),
+    ("10-files-light", |app, ctx| {
+        ctx.set_theme(ThemePreference::Light);
+        app.view = View::Files;
+    }),
+    ("10-journal-light", |app, _| app.transfers.tab = Tab::Journal),
+    ("11-files-english", |app, _| {
+        i18n::set(Language::En);
+        app.view = View::Files;
+    }),
+    ("11-settings-english", |app, _| {
+        app.view = View::Settings;
+    }),
+];
+
+pub struct Script {
+    out: PathBuf,
+    index: usize,
+    frames: u32,
+    waiting: Arc<AtomicBool>,
+}
+
+impl Script {
+    pub fn from_arguments() -> Option<Self> {
+        let mut arguments = std::env::args_os().skip_while(|a| a != "--screenshots");
+        let out = PathBuf::from(arguments.nth(1)?);
+        Some(Self { out, index: 0, frames: 0, waiting: Arc::default() })
+    }
+}
+
+/// Moves the script forward; called once per frame.
+pub fn step(app: &mut App, ctx: &Context) {
+    let Some(mut script) = app.script.take() else { return };
+    ctx.request_repaint();
+    if !script.waiting.load(Ordering::Acquire) {
+        let Some((name, setup)) = STEPS.get(script.index) else {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        };
+        if script.frames == 0 {
+            setup(app, ctx);
+        }
+        // The first frame sends commands, so the count starts again until they end.
+        script.frames = if app.engine.is_working() { 1 } else { script.frames + 1 };
+        if script.frames >= SETTLE {
+            script.waiting.store(true, Ordering::Release);
+            (script.frames, script.index) = (0, script.index + 1);
+            let (waiting, path) = (script.waiting.clone(), script.out.join(format!("{name}.png")));
+            ctx.request_screenshot(move |image| {
+                let [w, h] = image.size;
+                let pixels: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                if let Err(e) = image::save_buffer(&path, &pixels, w as u32, h as u32, image::ColorType::Rgba8) {
+                    eprintln!("{}: {e}", path.display());
+                }
+                waiting.store(false, Ordering::Release);
+            });
+        }
+    }
+    app.script = Some(script);
+}

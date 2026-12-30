@@ -1,0 +1,35 @@
+[package]
+name = "plikret-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "plikret"
+path = "src/main.rs"
+
+[dependencies]
+plikret-core.workspace = true
+plikret-net.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[features]
+# Lets tests replace the update server and its key.
+local-updates = ["plikret-net/local-updates"]
+
+[dev-dependencies]
+tempfile.workspace = true
+toml.workspace = true

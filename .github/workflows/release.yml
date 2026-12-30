@@ -1,0 +1,53 @@
+# Publishes a release for a tag such as v1.2.3.
+#
+# Installed programs accept only a description signed with the key stored in
+# the secret PLIKRET_SIGNING_KEY. The secret belongs to the environment
+# "release", which can require an approval before the key is used.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches the version of the program
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "The tag $env:GITHUB_REF_NAME does not match version $version" }
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked --workspace
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+      - name: Build and sign
+        shell: pwsh
+        env:
+          PLIKRET_SIGNING_KEY: ${{ secrets.PLIKRET_SIGNING_KEY }}
+        run: |
+          if (-not $env:PLIKRET_SIGNING_KEY) { throw 'The secret PLIKRET_SIGNING_KEY is missing' }
+          ./packaging/build.ps1
+      # Programs look at the newest published release, so it appears only when all files are in place.
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $notes = "packaging/notes/$version.en.txt"
+          $files = @("dist/Plikret-$version-setup.exe", "dist/Plikret-$version-windows-x86_64.zip", 'dist/update.json', 'dist/update.json.sig')
+          $text = if (Test-Path $notes) { @('--notes-file', $notes) } else { @('--generate-notes') }
+          gh release create $tag @files --draft --title "Plikret $version" @text
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release edit $tag --draft=false

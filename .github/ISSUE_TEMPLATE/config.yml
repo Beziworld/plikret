@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Luka w zabezpieczeniach / Vulnerability
+    url: https://github.com/Beziworld/plikret/security/advisories/new
+    about: Zgłoś prywatnie, nie w publicznym zgłoszeniu. / Report it privately, not in a public issue.

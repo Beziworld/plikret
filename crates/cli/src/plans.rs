@@ -6,16 +6,18 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+use plikret_core::git;
 use plikret_core::location::write_atomic;
 use plikret_core::model::{Deployment, Environment, Profile, TransferState};
 use plikret_core::plan::{ActionKind, Mode, Options, Plan};
 use plikret_core::store::{PlanState, StoredPlan};
 use plikret_core::{Error, Result, msg, t};
 use plikret_net::deploy::{self, Pair, Run};
+use plikret_net::steps;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::args::{Consent, ModeArg, Of, PlanRef};
+use crate::args::{Consent, ModeArg, Of, PlanRef, Releases};
 use crate::console::{printable, size, table};
 use crate::session::Session;
 
@@ -80,11 +82,33 @@ pub fn plan_text(plan: &Plan) -> String {
         conflicts = s.conflicts + s.blocked,
         skipped = s.skipped
     );
-    [printable(&plan.target_label), table(&rows), summary]
+    [printable(&plan.target_label), table(&rows), steps_text(plan), summary]
         .into_iter()
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Everything the plan does besides changing files.
+fn steps_text(plan: &Plan) -> String {
+    let rows: Vec<_> = plan.other_work().into_iter().map(|(label, text)| vec![label, text]).collect();
+    if plan.steps.commands().next().is_some() {
+        return format!("{}\n{}", table(&rows), t!("steps.no_undo"));
+    }
+    table(&rows)
+}
+
+/// Results of the steps; the output is shown only for those that failed.
+fn outcomes_text(d: &Deployment) -> String {
+    let mut out = Vec::new();
+    for s in &d.steps {
+        let result = s.error.as_ref().map_or_else(|| TransferState::Done.label(), ToString::to_string);
+        out.push(table(&[vec![s.stage.label(), s.what.clone(), result]]));
+        if s.error.is_some() && !s.output.trim().is_empty() {
+            out.push(s.output.trim().lines().map(|l| format!("  {}", printable(l))).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    out.join("\n")
 }
 
 pub fn deployment_text(d: &Deployment) -> String {
@@ -105,7 +129,11 @@ pub fn deployment_text(d: &Deployment) -> String {
         Some(e) => t!("cli.run_failed", id = d.id, done, total = d.items.len(), error = e),
         None => t!("cli.run_done", id = d.id, done),
     };
-    [printable(&d.label), table(&rows), result].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
+    [printable(&d.label), table(&rows), outcomes_text(d), result]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub async fn compare(session: &Session, pair: &Pair, options: Options) -> Result<Plan> {
@@ -131,7 +159,7 @@ pub async fn carry_out(session: &Session, plan: Plan, decisions: Decisions) -> R
             count = plan.summary().conflicts + plan.summary().blocked
         )));
     }
-    if !plan.actions.iter().any(|a| a.kind.changes_something()) {
+    if !plan.changes_something() {
         session.console.result(&plan_json(&plan)?, || plan_text(&plan));
         return Ok(0);
     }
@@ -225,6 +253,7 @@ pub async fn plan(
     of: &Of,
     mode: ModeArg,
     max_deletes: Option<usize>,
+    commits: Option<&str>,
     out: Option<&Path>,
 ) -> Result<i32> {
     let project = session.store.find_project(&of.project)?;
@@ -237,7 +266,13 @@ pub async fn plan(
     if let Some(limit) = max_deletes {
         options.max_deletes = limit;
     }
-    let plan = compare(session, &Pair::of_project(&project, &of.target, &profile)?, options).await?;
+    let mut pair = Pair::of_project(&project, &of.target, &profile)?;
+    if let Some(range) = commits {
+        let (from, to) = range.split_once("..").unwrap_or((range, ""));
+        let to = if to.is_empty() { "HEAD" } else { to };
+        pair.range = Some(git::changes(Path::new(&project.local_root), from, to)?);
+    }
+    let plan = compare(session, &pair, options).await?;
     session.store.save_plan(&plan, "cli")?;
     let json = plan_json(&plan)?;
     if let Some(path) = out {
@@ -271,7 +306,7 @@ pub async fn apply(session: &Session, which: &PlanRef, replace: bool, verify: bo
     for profile in [stored.plan.source.profile, stored.plan.target.profile].into_iter().flatten() {
         session.connect(&session.store.profile(profile)?).await?;
     }
-    if !stored.plan.actions.iter().any(|a| a.kind.changes_something()) && stored.plan.summary().conflicts == 0 {
+    if !stored.plan.changes_something() && stored.plan.summary().conflicts == 0 {
         session.console.result(&plan_json(&stored.plan)?, || plan_text(&stored.plan));
         return Ok(0);
     }
@@ -307,12 +342,14 @@ fn decide(session: &Session, id: Uuid, approve: bool) -> Result<()> {
 pub fn consents(session: &Session, action: Consent) -> Result<i32> {
     match action {
         Consent::List => {
-            let plans = session.store.pending_plans()?;
+            let mut plans = session.store.pending_plans()?;
+            // Consent does not start a plan, so approved ones stay visible.
+            plans.extend(session.store.approved_plans()?);
             let json: Vec<_> = plans
                 .iter()
                 .map(|p| {
                     let s = p.plan.summary();
-                    json!({"plan": p.plan.plan_id, "origin": p.origin, "label": p.plan.target_label, "expiresAt": p.plan.expires_at,
+                    json!({"plan": p.plan.plan_id, "state": p.state, "origin": p.origin, "label": p.plan.target_label, "expiresAt": p.plan.expires_at,
                         "writes": s.writes, "deletes": s.deletes, "bytes": s.bytes})
                 })
                 .collect();
@@ -323,6 +360,11 @@ pub fn consents(session: &Session, action: Consent) -> Result<i32> {
                     p.origin.clone(),
                     p.plan.target_label.clone(),
                     t!("cli.counts", writes = s.writes, deletes = s.deletes),
+                    if p.state == PlanState::Approved {
+                        format!("plikret apply {}", p.plan.plan_id)
+                    } else {
+                        String::new()
+                    },
                 ]
             };
             session.console.result(&json.into(), || table(&plans.iter().map(row).collect::<Vec<_>>()));
@@ -336,6 +378,27 @@ pub fn consents(session: &Session, action: Consent) -> Result<i32> {
             session.console.result(&json!({"plan": plan, "state": "rejected"}), || t!("cli.rejected", id = plan));
         }
     }
+    Ok(0)
+}
+
+pub async fn releases(session: &Session, action: Releases) -> Result<i32> {
+    let (Releases::List { of } | Releases::Return { of, .. }) = &action;
+    let project = session.store.find_project(&of.project)?;
+    let target = project
+        .targets
+        .get(&of.target)
+        .ok_or_else(|| Error::NotFound(msg!("deploy.target_gone", target = of.target)))?;
+    session.connect(&session.store.profile(target.profile)?).await?;
+    if let Releases::Return { release, .. } = &action {
+        let plan = deploy::prepare_return(&session.hub, &project, &of.target, release.as_deref()).await?;
+        return carry_out(session, plan, Decisions::default()).await;
+    }
+    let current = steps::current(&session.hub, target.profile, &target.root, &session.cancel).await?;
+    let list = steps::releases(&session.hub, target.profile, &target.root).await?;
+    let serves = |id: &String| Some(id) == current.as_ref();
+    let json: Vec<_> = list.iter().map(|id| json!({"id": id, "current": serves(id)})).collect();
+    let row = |id: &String| vec![id.clone(), if serves(id) { t!("steps.current") } else { String::new() }];
+    session.console.result(&json.into(), || table(&list.iter().map(row).collect::<Vec<_>>()));
     Ok(0)
 }
 

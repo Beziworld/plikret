@@ -4,21 +4,25 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
-use plikret_core::connection::{self, FtpMode, FtpProxy, FtpProxyKind, Proxy, ProxyKind};
+use plikret_core::connection::{self, FtpMode, FtpProxy, FtpProxyKind, Proxy, ProxyKind, Reach};
 use plikret_core::exchange::{self, Format, Import, ImportItem};
+use plikret_core::flow::{self, Hours, Retry};
 use plikret_core::i18n::{self, LANGUAGE, Language, Message};
 use plikret_core::location::{install_dir, write_atomic};
 use plikret_core::manner::{self, Existing, Types};
 use plikret_core::model::{
     AgentAccess, Auth, Environment, Event, Profile, Project, Protocol, Target, Transfer, TransferState,
 };
+use plikret_core::portable;
 use plikret_core::rules::{Rule, RuleSet};
+use plikret_core::steps::{Check, Stage, Steps};
 use plikret_core::store::TrustedHost;
 use plikret_core::system::{self, BACKGROUND, UPDATES, Updates};
 use plikret_core::templates::{self, Template};
 use plikret_core::text::printable;
 use plikret_core::{Error, Result, msg, path as paths, t};
 use plikret_net::backend::Nobody;
+use plikret_net::deploy::BACKUP_DAYS;
 use plikret_net::hub::{Access, Hub};
 use plikret_net::proxy::Network;
 use plikret_net::update::{PROGRAM, Updater};
@@ -26,7 +30,7 @@ use serde_json::json;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::args::{AuthArg, Config, FormatArg, Jobs, Projects, RuleKind, SiteFields, Sites, Trust, Vault};
+use crate::args::{AuthArg, Config, FormatArg, Jobs, Projects, RuleKind, SiteFields, Sites, StepFields, Trust, Vault};
 use crate::console::{size, table};
 use crate::session::Session;
 
@@ -133,7 +137,7 @@ fn save(session: &Session, p: &Profile) -> Result<()> {
     Ok(())
 }
 
-fn read_secret() -> Result<Zeroizing<String>> {
+pub fn read_secret() -> Result<Zeroizing<String>> {
     let mut text = Zeroizing::new(String::new());
     std::io::stdin().lock().take(SECRET_LIMIT).read_to_string(&mut text)?;
     Ok(Zeroizing::new(text.trim_end_matches(['\r', '\n']).to_owned()))
@@ -237,9 +241,10 @@ pub fn projects(session: &Session, action: Projects) -> Result<i32> {
             let template = p.template.as_deref().and_then(Template::by_id);
             let rules =
                 p.targets.get(&target).map(|t| t.rules.clone()).or(template.map(Template::rules)).unwrap_or_default();
+            let steps = p.targets.get(&target).map(|t| t.steps.clone()).unwrap_or_default();
             p.targets.insert(
                 target,
-                Target { profile: store.find_profile(&site)?.id, root: paths::normalize(&root)?, rules },
+                Target { profile: store.find_profile(&site)?.id, root: paths::normalize(&root)?, rules, steps },
             );
             saved(&p)?;
         }
@@ -258,6 +263,35 @@ pub fn projects(session: &Session, action: Projects) -> Result<i32> {
             RuleSet::compile(rules)?;
             saved(&p)?;
         }
+        Projects::Steps { project, target, fields } => {
+            let mut p = store.find_project(&project)?;
+            let missing = || Error::NotFound(msg!("deploy.target_gone", target));
+            let steps = &mut p.targets.get_mut(&target).ok_or_else(missing)?.steps;
+            apply_steps(steps, *fields);
+            steps.validate()?;
+            saved(&p)?;
+        }
+        Projects::Save { project, out } => {
+            let p = store.find_project(&project)?;
+            let file = out.unwrap_or_else(|| Path::new(&p.local_root).join(portable::FILE));
+            portable::save(&p, &store.profiles()?, &file)?;
+            console.result(&json!({"file": file}), || t!("cli.saved", name = file.display()));
+        }
+        Projects::Load { directory, file } => {
+            let root = std::path::absolute(directory)?;
+            let loaded = portable::load(&file.unwrap_or_else(|| root.join(portable::FILE)), &root, &store.profiles()?)?;
+            if store.projects()?.iter().any(|p| p.name == loaded.project.name) {
+                return Err(Error::Conflict(msg!("cli.name_taken", name = loaded.project.name)));
+            }
+            store.save_project(&loaded.project)?;
+            console.result(&json!({"project": loaded.project, "missing": loaded.missing}), || {
+                let text = project_text(&loaded.project);
+                if loaded.missing.is_empty() {
+                    return text;
+                }
+                format!("{text}\n{}", t!("portable.missing", names = loaded.missing.join(", ")))
+            });
+        }
         Projects::Remove { project } => {
             let p = store.find_project(&project)?;
             console.confirm(&msg!("cli.remove_question", name = p.name))?;
@@ -268,6 +302,40 @@ pub fn projects(session: &Session, action: Projects) -> Result<i32> {
     Ok(0)
 }
 
+/// Changes only the given settings.
+fn apply_steps(steps: &mut Steps, f: StepFields) {
+    if f.clear {
+        *steps = Steps::default();
+    }
+    if !f.before.is_empty() {
+        steps.before = f.before;
+    }
+    if !f.after.is_empty() {
+        steps.after = f.after;
+    }
+    if let Some(url) = f.check {
+        steps.check = if url.is_empty() { None } else { Some(Check { url, ..steps.check.take().unwrap_or_default() }) };
+    }
+    if let Some(check) = &mut steps.check {
+        check.status = f.check_status.or(check.status);
+        check.contains = f.check_text.unwrap_or(std::mem::take(&mut check.contains));
+    }
+    match f.releases {
+        Some(true) => drop(steps.releases.get_or_insert_default()),
+        Some(false) => steps.releases = None,
+        None => {}
+    }
+    if let Some(releases) = &mut steps.releases {
+        releases.keep = f.keep_releases.unwrap_or(releases.keep);
+        if !f.shared.is_empty() {
+            releases.shared = f.shared;
+        }
+        if !f.live.is_empty() {
+            releases.live = f.live;
+        }
+    }
+}
+
 fn project_text(p: &Project) -> String {
     let mut rows = vec![vec![p.name.clone(), p.local_root.clone()]];
     for (name, target) in &p.targets {
@@ -276,6 +344,13 @@ fn project_text(p: &Project) -> String {
             [(t!("cli.protected"), &target.rules.protect), (t!("cli.excluded"), &target.rules.exclude)]
         {
             rows.extend(rules.iter().map(|r| vec![format!("  {label}"), r.pattern.clone(), r.reason.to_string()]));
+        }
+        let steps = &target.steps;
+        rows.extend(steps.commands().map(|(stage, command)| vec![format!("  {}", stage.label()), command.to_owned()]));
+        rows.extend(steps.check.iter().map(|c| vec![format!("  {}", Stage::Check.label()), c.url.clone()]));
+        if let Some(r) = &steps.releases {
+            let text = t!("steps.kept", count = r.keep);
+            rows.push(vec![format!("  {}", Stage::Release.label()), text, r.shared.join(", ")]);
         }
     }
     table(&rows)
@@ -471,7 +546,17 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
             let types: Types = session.store.setting(manner::TYPES)?.unwrap_or_default();
             let upload: Existing = session.store.setting(manner::EXISTING_UPLOAD)?.unwrap_or_default();
             let download: Existing = session.store.setting(manner::EXISTING_DOWNLOAD)?.unwrap_or_default();
+            let (store, reach) =
+                (&session.store, session.store.setting::<Reach>(connection::FTP_REACH)?.unwrap_or_default());
+            let retry: Retry = store.setting(flow::RETRY)?.unwrap_or_default();
+            let hours: Hours = store.setting(flow::HOURS)?.unwrap_or_default();
+            let limit: u32 = store.setting(flow::LIMIT)?.unwrap_or(0);
+            let backup_days: u32 = store.setting(BACKUP_DAYS)?.unwrap_or(0);
+            let times = format!("{}-{}", flow::format_time(hours.from), flow::format_time(hours.to));
             let json = json!({
+                "retry": retry, "limitKib": limit, "backupDays": backup_days,
+                "limitHours": {"enabled": hours.enabled, "hours": times, "kib": hours.kib},
+                "ftpActiveAddress": reach.address, "ftpActivePorts": reach.ports_text(),
                 "language": language.code(), "data": data,
                 "background": background, "autostart": autostart, "updates": updates,
                 "ftpActive": ftp_active, "proxy": proxy, "ftpProxy": ftp_proxy, "transferType": types.mode,
@@ -491,6 +576,7 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
                     vec![t!("cli.language"), language.name().into()],
                     vec![t!("cli.data"), data.clone()],
                     vec![t!("app.background"), answer(background)],
+                    vec![t!("tasks.clean_days"), backup_days.to_string()],
                     vec![t!("app.autostart"), answer(autostart)],
                     vec![t!("app.updates"), mode],
                     vec![t!("app.ftp_mode"), if ftp_active { FtpMode::Active } else { FtpMode::Passive }.label()],
@@ -499,6 +585,16 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
                     vec![t!("app.transfer_type"), types.mode.label()],
                     vec![t!("app.existing_upload"), upload.label()],
                     vec![t!("app.existing_download"), download.label()],
+                    vec![t!("flow.attempts"), retry.attempts.to_string()],
+                    vec![t!("flow.delay"), t!("flow.seconds", count = retry.delay)],
+                    vec![t!("flow.wait"), t!("app.minutes", count = retry.wait)],
+                    vec![t!("app.total_limit"), limit.to_string()],
+                    vec![
+                        t!("flow.hours"),
+                        if hours.enabled { format!("{times}: {}", hours.kib) } else { answer(false) },
+                    ],
+                    vec![t!("proxy.reach_address"), reach.address.map(|a| a.to_string()).unwrap_or_default()],
+                    vec![t!("proxy.reach_ports"), reach.ports_text()],
                 ])
             });
         }
@@ -517,6 +613,15 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
             transfer_type,
             existing_upload,
             existing_download,
+            retries,
+            retry_delay,
+            wait_minutes,
+            limit_kib,
+            hours,
+            hours_kib,
+            ftp_active_address,
+            ftp_active_ports,
+            backup_days,
         } => {
             let store = &session.store;
             if background.is_some() || autostart.is_some() {
@@ -535,6 +640,42 @@ pub fn config(session: &Session, action: Config) -> Result<i32> {
                 if let Some(existing) = existing {
                     store.set_setting(key, &Existing::from(existing))?;
                 }
+            }
+            if retries.is_some() || retry_delay.is_some() || wait_minutes.is_some() {
+                let old: Retry = store.setting(flow::RETRY)?.unwrap_or_default();
+                let new = Retry {
+                    attempts: retries.unwrap_or(old.attempts),
+                    delay: retry_delay.unwrap_or(old.delay),
+                    wait: wait_minutes.unwrap_or(old.wait),
+                };
+                new.validate()?;
+                store.set_setting(flow::RETRY, &new)?;
+            }
+            if let Some(kib) = limit_kib {
+                store.set_setting(flow::LIMIT, &kib)?;
+            }
+            if hours.is_some() || hours_kib.is_some() {
+                let mut new: Hours = store.setting(flow::HOURS)?.unwrap_or_default();
+                match hours.as_deref() {
+                    Some("off") => new.enabled = false,
+                    Some(text) => {
+                        let (from, to) =
+                            text.split_once('-').ok_or_else(|| Error::invalid(msg!("flow.bad_time", text)))?;
+                        (new.enabled, new.from, new.to) = (true, flow::parse_time(from)?, flow::parse_time(to)?);
+                    }
+                    None => {}
+                }
+                new.kib = hours_kib.unwrap_or(new.kib);
+                store.set_setting(flow::HOURS, &new)?;
+            }
+            if ftp_active_address.is_some() || ftp_active_ports.is_some() {
+                let old: Reach = store.setting(connection::FTP_REACH)?.unwrap_or_default();
+                let address = ftp_active_address.or_else(|| old.address.map(|a| a.to_string())).unwrap_or_default();
+                let ports = ftp_active_ports.unwrap_or_else(|| old.ports_text());
+                store.set_setting(connection::FTP_REACH, &Reach::parse(&address, &ports)?)?;
+            }
+            if let Some(days) = backup_days {
+                store.set_setting(BACKUP_DAYS, &days)?;
             }
             if let Some(mode) = updates {
                 session.store.set_setting(UPDATES, &Updates::from(mode))?;

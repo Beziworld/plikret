@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use plikret_core::manner::{Existing, Manner};
 use plikret_core::model::{EntryKind, Location};
 use plikret_core::plan::Plan;
-use plikret_core::text::Document;
 use plikret_core::{Error, Result, msg, path as paths, t};
 use plikret_net::Backend;
 use plikret_net::deploy;
@@ -16,9 +15,6 @@ use crate::args::Transfer;
 use crate::console::{size, table};
 use crate::plans::{self, Decisions};
 use crate::session::Session;
-
-/// Largest file compared as text.
-pub const TEXT_LIMIT: u64 = 5 * 1024 * 1024;
 
 pub async fn list(session: &Session, place: &str) -> Result<i32> {
     let (place, _) = session.place(place).await?;
@@ -124,32 +120,10 @@ pub async fn prepare(
     Ok(if decisions.is_empty() { plan } else { plan.with_decisions(&decisions) })
 }
 
-/// Reads a text file of limited size.
-pub async fn text(session: &Session, place: &Location) -> Result<Document> {
-    let backend = session.hub.open(place.profile, Access::Read).await?;
-    let entry = backend.stat(&place.path).await?.ok_or_else(|| Error::NotFound(place.path.clone().into()))?;
-    if entry.kind != EntryKind::File {
-        return Err(Error::invalid(msg!("transfer.not_file", path = place.path)));
-    }
-    let too_large = || Error::invalid(msg!("cli.large_text", path = place.path));
-    if entry.size > TEXT_LIMIT {
-        return Err(too_large());
-    }
-    let mut content = Vec::new();
-    let mut reader = backend.read(&place.path, 0).await?;
-    while let Some(chunk) = reader.next().await? {
-        content.extend_from_slice(&chunk);
-        // The file may grow while it is being read.
-        if content.len() as u64 > TEXT_LIMIT {
-            return Err(too_large());
-        }
-    }
-    Document::decode(&content).ok_or_else(|| Error::invalid(msg!("cli.binary", path = place.path)))
-}
-
 pub async fn diff(session: &Session, left: &str, right: &str) -> Result<i32> {
     let (a, b) = (session.place(left).await?.0, session.place(right).await?.0);
-    let (a, b) = (text(session, &a).await?.text, text(session, &b).await?.text);
+    let (a, b) =
+        (plikret_net::ops::text(&session.hub, &a).await?.text, plikret_net::ops::text(&session.hub, &b).await?.text);
     let diff = plikret_core::text::unified(&a, &b, left, right);
     session
         .console

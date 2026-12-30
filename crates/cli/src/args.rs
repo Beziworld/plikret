@@ -38,6 +38,48 @@ pub enum Command {
     Ls {
         place: String,
     },
+    Find {
+        place: String,
+        #[command(flatten)]
+        conditions: Conditions,
+    },
+    Size {
+        #[arg(required = true)]
+        sources: Vec<String>,
+    },
+    Chmod {
+        #[arg(required = true)]
+        sources: Vec<String>,
+        #[arg(long = "files", id = "file_mode", value_name = "MODE")]
+        files: Option<String>,
+        #[arg(long = "dirs", id = "dir_mode", value_name = "MODE")]
+        dirs: Option<String>,
+    },
+    Rename {
+        place: String,
+        #[command(flatten)]
+        fields: RenameFields,
+    },
+    Pack {
+        archive_name: String,
+        #[arg(required = true)]
+        sources: Vec<String>,
+    },
+    Unpack {
+        remote_file: String,
+        #[arg(long)]
+        into: Option<String>,
+    },
+    Link {
+        remote_file: String,
+        #[arg(long = "hours", id = "valid_hours", default_value_t = 24)]
+        hours: u64,
+    },
+    Tunnel {
+        site: String,
+        #[arg(value_name = "[PORT:]HOST:PORT")]
+        address: String,
+    },
     Get(Transfer),
     Put(Transfer),
     Copy(Transfer),
@@ -52,6 +94,8 @@ pub enum Command {
         mode: ModeArg,
         #[arg(long)]
         max_deletes: Option<usize>,
+        #[arg(long, value_name = "FROM..TO")]
+        commits: Option<String>,
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -81,6 +125,10 @@ pub enum Command {
         withdraw_new: bool,
         #[arg(long)]
         replace: bool,
+    },
+    Releases {
+        #[command(subcommand)]
+        action: Releases,
     },
     Consent {
         #[command(subcommand)]
@@ -126,11 +174,142 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<Config>,
     },
+    Backup {
+        #[command(subcommand)]
+        action: Option<Backup>,
+    },
+    Sync {
+        #[command(subcommand)]
+        action: Option<SyncAction>,
+    },
+    Tasks {
+        #[command(subcommand)]
+        action: Option<Tasks>,
+    },
+    Copies {
+        #[command(subcommand)]
+        action: SiteCopies,
+    },
     Update {
         #[arg(long)]
         install: bool,
     },
     Mcp,
+}
+
+/// Conditions that a found entry has to fulfil.
+#[derive(Args)]
+pub struct Conditions {
+    #[arg(long = "name", id = "entry_name", value_name = "NAME")]
+    pub name: Option<String>,
+    #[arg(long = "text", id = "inner_text", value_name = "TEXT")]
+    pub text: Option<String>,
+    #[arg(long, value_name = "SIZE")]
+    pub min: Option<String>,
+    #[arg(long, value_name = "SIZE")]
+    pub max: Option<String>,
+    #[arg(long, value_name = "DAYS")]
+    pub newer_days: Option<u32>,
+    #[arg(long, value_name = "DAYS")]
+    pub older_days: Option<u32>,
+}
+
+/// Changes of names, applied in the order of the fields.
+#[derive(Args)]
+#[group(id = "rename_fields")]
+pub struct RenameFields {
+    #[arg(long = "name", id = "entry_name", value_name = "NAME", required = true)]
+    pub name: String,
+    #[arg(long)]
+    pub find: Option<String>,
+    #[arg(long, requires = "find")]
+    pub with: Option<String>,
+    #[arg(long, requires = "find")]
+    pub regex: bool,
+    #[arg(long)]
+    pub prefix: Option<String>,
+    #[arg(long)]
+    pub suffix: Option<String>,
+    #[arg(long, value_name = "START")]
+    pub counter: Option<u32>,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Data included in a copy or in the exchange.
+#[derive(Args)]
+pub struct ScopeArgs {
+    #[arg(long)]
+    pub keys: bool,
+    #[arg(long)]
+    pub settings: bool,
+    #[arg(long = "folder")]
+    pub folders: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Backup {
+    List,
+    Save {
+        file: PathBuf,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[arg(long)]
+        stdin: bool,
+    },
+    Load {
+        file: PathBuf,
+        #[arg(long)]
+        exact: bool,
+        #[arg(long = "overwrite", id = "overwrite")]
+        replace: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        stdin: bool,
+    },
+    Auto {
+        #[arg(id = "copies", value_name = "TRUE|FALSE", action = clap::ArgAction::Set)]
+        enabled: bool,
+        #[arg(long)]
+        keep: Option<usize>,
+        #[arg(long)]
+        stdin: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SyncAction {
+    Status,
+    On {
+        directory: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[arg(long)]
+        stdin: bool,
+    },
+    Scope {
+        #[command(flatten)]
+        scope: ScopeArgs,
+    },
+    Off,
+    Run {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Choose {
+        item: String,
+        #[arg(value_enum)]
+        side: Side,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Side {
+    Mine,
+    Theirs,
 }
 
 #[derive(Args)]
@@ -281,9 +460,63 @@ pub enum Projects {
         #[arg(long)]
         remove: bool,
     },
+    Steps {
+        project: String,
+        target: String,
+        #[command(flatten)]
+        fields: Box<StepFields>,
+    },
+    Save {
+        project: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Load {
+        directory: PathBuf,
+        #[arg(long, id = "description", value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
     Remove {
         project: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum Releases {
+    List {
+        #[command(flatten)]
+        of: Of,
+    },
+    Return {
+        #[command(flatten)]
+        of: Of,
+        release: Option<String>,
+    },
+}
+
+/// Steps of a deployment. Given lists replace the previous ones.
+#[derive(Args)]
+pub struct StepFields {
+    #[arg(long, value_name = "COMMAND")]
+    pub before: Vec<String>,
+    #[arg(long, value_name = "COMMAND")]
+    pub after: Vec<String>,
+    #[arg(long, value_name = "COMMAND")]
+    pub live: Vec<String>,
+    #[arg(long, value_name = "URL")]
+    pub check: Option<String>,
+    #[arg(long)]
+    pub check_status: Option<u16>,
+    #[arg(long)]
+    pub check_text: Option<String>,
+    #[arg(long)]
+    pub releases: Option<bool>,
+    #[arg(long)]
+    pub keep_releases: Option<usize>,
+    #[arg(long, value_name = "PATH")]
+    pub shared: Vec<String>,
+    #[arg(long)]
+    pub clear: bool,
 }
 
 #[derive(Subcommand)]
@@ -323,6 +556,95 @@ pub enum Vault {
 }
 
 #[derive(Subcommand)]
+pub enum Tasks {
+    List,
+    Add {
+        task: String,
+        #[arg(long)]
+        from: String,
+        /// Encrypted copies with older versions.
+        #[arg(long, value_name = "DIRECTORY", conflicts_with_all = ["copy_to", "replace", "mirror"])]
+        archive: Option<PathBuf>,
+        #[arg(long = "to", id = "copy_to", value_name = "PLACE", required_unless_present = "archive")]
+        to: Option<String>,
+        #[arg(long)]
+        replace: bool,
+        #[arg(long)]
+        mirror: bool,
+        #[command(flatten)]
+        fields: TaskFields,
+        #[arg(long)]
+        stdin: bool,
+    },
+    Edit {
+        task: String,
+        #[arg(long = "enabled", id = "task_enabled", action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+        #[command(flatten)]
+        fields: TaskFields,
+        #[arg(long)]
+        stdin: bool,
+    },
+    Remove {
+        task: String,
+    },
+    Run {
+        #[arg(required_unless_present = "due")]
+        task: Option<String>,
+        #[arg(long, conflicts_with = "task")]
+        due: bool,
+    },
+    Clean,
+}
+
+#[derive(Args)]
+pub struct TaskFields {
+    #[arg(long, value_name = "HH:MM")]
+    pub at: Option<String>,
+    #[arg(long, value_name = "1-7")]
+    pub days: Option<String>,
+    #[arg(long = "keep", id = "keep_versions")]
+    pub keep: Option<usize>,
+    #[arg(long = "max-size", id = "max_size")]
+    pub max_size: Option<String>,
+    #[arg(long)]
+    pub exclude: Vec<String>,
+    #[arg(long, value_name = "mysql://USER@HOST/NAME")]
+    pub database: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub enum SiteCopies {
+    List {
+        #[command(flatten)]
+        of: CopiesOf,
+    },
+    Check {
+        #[command(flatten)]
+        of: CopiesOf,
+        #[arg(long = "id", id = "copy_version")]
+        version: Option<String>,
+    },
+    Restore {
+        #[command(flatten)]
+        of: CopiesOf,
+        #[arg(id = "restore_into")]
+        into: PathBuf,
+        #[arg(long = "id", id = "copy_version")]
+        version: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct CopiesOf {
+    /// Name of a task, or a directory with copies.
+    #[arg(id = "copies_of", value_name = "TASK|DIRECTORY")]
+    pub of: String,
+    #[arg(long)]
+    pub stdin: bool,
+}
+
+#[derive(Subcommand)]
 pub enum Config {
     Show,
     Language {
@@ -343,6 +665,24 @@ pub enum Config {
         existing_upload: Option<ExistingArg>,
         #[arg(long, value_enum)]
         existing_download: Option<ExistingArg>,
+        #[arg(long)]
+        retries: Option<u32>,
+        #[arg(long)]
+        retry_delay: Option<u32>,
+        #[arg(long)]
+        wait_minutes: Option<u32>,
+        #[arg(long)]
+        limit_kib: Option<u32>,
+        #[arg(long)]
+        hours: Option<String>,
+        #[arg(long)]
+        hours_kib: Option<u32>,
+        #[arg(long)]
+        ftp_active_address: Option<String>,
+        #[arg(long)]
+        ftp_active_ports: Option<String>,
+        #[arg(long)]
+        backup_days: Option<u32>,
     },
     Proxy {
         #[arg(value_enum)]

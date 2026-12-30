@@ -1,5 +1,7 @@
 //! Questions that need an answer before the work continues.
 
+use std::time::{Duration, Instant};
+
 use egui::{self, Id, Key, Modal, RichText, ScrollArea, Ui};
 use plikret_core::model::{AgentAccess, Deployment, Location, Profile, TransferState};
 use plikret_core::plan::{ActionKind, Mode};
@@ -14,15 +16,16 @@ use zeroize::Zeroizing;
 use crate::Action;
 use crate::commands::Do;
 use crate::editors;
+use crate::ending::Ending;
 use crate::engine::{Command, Engine};
 use crate::plans::Review;
 use crate::theme::{mono, palette};
+use crate::tools::Tool;
 use crate::widgets::{Kind, Tone, button, button_if, choice, field, hint, notice, title};
 
 pub enum NameFor {
     NewDir,
     Rename(String),
-    Mode(Vec<String>),
 }
 
 /// Change that is carried out only after a confirmation.
@@ -30,6 +33,7 @@ pub enum Confirmed {
     SaveProfile(Box<Profile>, Option<Zeroizing<String>>),
     DeleteProfile(Uuid),
     DeleteProject(Uuid),
+    DeleteTask(Uuid),
     ForgetHost(String),
     Unprotect {
         project: Uuid,
@@ -87,7 +91,12 @@ pub enum Dialog {
         change: Option<Confirmed>,
     },
     Review(Box<Review>),
-    Report(Deployment),
+    Report(Box<Deployment>),
+    /// Changes of one file in the unified format.
+    Difference {
+        path: String,
+        text: String,
+    },
     Sync {
         /// Directories of the left and the right panel.
         places: [Location; 2],
@@ -103,6 +112,13 @@ pub enum Dialog {
         program: String,
         automatic: bool,
     },
+    /// The computer is about to be put to sleep or turned off.
+    Countdown {
+        ending: Ending,
+        until: Instant,
+    },
+    /// Window of a tool for files.
+    Tool(Box<Tool>),
     Keys,
     About,
 }
@@ -157,8 +173,9 @@ impl Dialog {
 
     fn width(&self) -> f32 {
         match self {
-            Self::Review(_) | Self::Report(_) => 860.0,
+            Self::Review(_) | Self::Report(_) | Self::Difference { .. } => 860.0,
             Self::Sync { .. } => 560.0,
+            Self::Tool(tool) => tool.width(),
             _ => 460.0,
         }
     }
@@ -187,7 +204,13 @@ impl Dialog {
             self.contents(ui, engine, profiles, actions)
         });
         // A click outside must not discard an answer that was being prepared.
-        shown.inner || (!shown.any_popup_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
+        let escaped = !shown.inner
+            && !shown.any_popup_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        if escaped && matches!(self, Self::Countdown { .. }) {
+            actions.push(Action::End(false));
+        }
+        shown.inner || escaped
     }
 
     fn contents(&mut self, ui: &mut Ui, engine: &Engine, profiles: &[Profile], actions: &mut Vec<Action>) -> bool {
@@ -202,24 +225,15 @@ impl Dialog {
                 let (name, label, confirm) = match what {
                     NameFor::NewDir => (t!("app.new_dir"), t!("app.name"), t!("app.create")),
                     NameFor::Rename(_) => (t!("app.rename"), t!("app.name"), t!("app.rename")),
-                    NameFor::Mode(_) => (t!("app.permissions"), t!("app.octal"), t!("app.save")),
                 };
                 title(ui, &name);
                 first_field(ui, &label, text, false);
-                let mode = u32::from_str_radix(text.trim(), 8).ok().filter(|m| *m <= 0o7777);
-                let ready = match what {
-                    NameFor::Mode(_) => mode.is_some(),
-                    _ => !text.trim().is_empty(),
-                };
-                let choice = decide(ui, &confirm, ready, Kind::Primary);
+                let choice = decide(ui, &confirm, !text.trim().is_empty(), Kind::Primary);
                 if choice == Some(true) {
                     let (parent, name) = (place.clone(), text.clone());
                     actions.push(Action::Send(match what {
                         NameFor::NewDir => Command::MakeDir { parent, name },
                         NameFor::Rename(from) => Command::Rename { parent, from: from.clone(), to: name },
-                        NameFor::Mode(names) => {
-                            Command::SetMode { parent, names: names.clone(), mode: mode.unwrap_or_default() }
-                        }
                     }));
                 }
                 choice.is_some()
@@ -301,8 +315,10 @@ impl Dialog {
                 }
                 answer.is_some()
             }
+            Self::Tool(tool) => tool.show(ui, engine, profiles, actions),
             Self::Review(review) => review.show(ui, engine, actions),
-            Self::Report(done) => report(ui, done),
+            Self::Report(done) => report(ui, done, actions),
+            Self::Difference { path, text } => difference(ui, path, text),
             Self::Sync { places, to, mode, max_deletes } => {
                 title(ui, &t!("app.sync"));
                 hint(ui, &t!("app.sync_hint"));
@@ -328,6 +344,17 @@ impl Dialog {
                 if let (Some(true), Some(max_deletes)) = (answer, limit) {
                     let (source, target) = (places[1 - *to].clone(), places[*to].clone());
                     actions.push(Action::Send(Command::Sync { source, target, mode: *mode, max_deletes }));
+                }
+                answer.is_some()
+            }
+            Self::Countdown { ending, until } => {
+                title(ui, &t!("ending.title"));
+                let left = until.saturating_duration_since(Instant::now());
+                ui.label(ending.warning(left.as_secs_f32().ceil() as u64));
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                let answer = decide(ui, &t!("ending.now"), true, Kind::Danger);
+                if let Some(now) = answer {
+                    actions.push(Action::End(now));
                 }
                 answer.is_some()
             }
@@ -443,7 +470,31 @@ fn printable_lines(text: &str) -> String {
     text.lines().map(printable).collect::<Vec<_>>().join("\n")
 }
 
-fn report(ui: &mut Ui, done: &Deployment) -> bool {
+/// Shows changed lines with their surroundings.
+fn difference(ui: &mut Ui, path: &str, text: &str) -> bool {
+    let p = palette(ui.ctx());
+    title(ui, &printable(path));
+    if text.is_empty() {
+        hint(ui, &t!("cli.equal"));
+    }
+    let lines: Vec<_> = text.lines().skip(2).collect();
+    let height = ui.available_height().clamp(160.0, 520.0);
+    ScrollArea::both().max_height(height).auto_shrink([false, true]).show_rows(ui, 18.0, lines.len(), |ui, range| {
+        for line in &lines[range] {
+            let ink = match line.as_bytes().first() {
+                Some(b'+') => p.accent,
+                Some(b'-') => p.danger,
+                Some(b'@') => p.muted,
+                _ => p.ink,
+            };
+            ui.add(egui::Label::new(mono(&printable(line)).color(ink)).extend());
+        }
+    });
+    ui.add_space(6.0);
+    button(ui, &t!("app.close"), Kind::Primary).clicked()
+}
+
+fn report(ui: &mut Ui, done: &Deployment, actions: &mut Vec<Action>) -> bool {
     let p = palette(ui.ctx());
     title(ui, &printable(&done.label));
     let good = done.items.iter().filter(|i| i.state == TransferState::Done).count();
@@ -452,6 +503,7 @@ fn report(ui: &mut Ui, done: &Deployment) -> bool {
         None => notice(ui, &t!("app.done", count = good), Tone::Ok),
     }
     hint(ui, &t!("app.report_count", done = good, total = done.items.len()));
+    crate::steps::finished(ui, done);
     let height = ui.available_height().clamp(160.0, 420.0);
     ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show_rows(
         ui,
@@ -474,5 +526,12 @@ fn report(ui: &mut Ui, done: &Deployment) -> bool {
         },
     );
     ui.add_space(6.0);
-    button(ui, &t!("app.close"), Kind::Primary).clicked()
+    // Files arrived, so only a step can be the reason to take them back.
+    let undo = done.steps.iter().any(|s| s.error.is_some())
+        && (done.release.is_some() || good > 0)
+        && button(ui, &t!("app.undo"), Kind::Danger).clicked();
+    if undo {
+        actions.push(Action::Send(Command::Restore { job: done.id, withdraw: false }));
+    }
+    undo || button(ui, &t!("app.close"), Kind::Primary).clicked()
 }

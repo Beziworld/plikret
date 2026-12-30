@@ -4,9 +4,11 @@
 
 mod commands;
 mod compare;
+mod copies;
 mod dialogs;
 mod editing;
 mod editors;
+mod ending;
 mod engine;
 mod files;
 mod frame;
@@ -21,8 +23,11 @@ mod screenshots;
 mod settings;
 mod sidebar;
 mod sites;
+mod steps;
+mod tasks;
 mod terminal;
 mod theme;
+mod tools;
 mod transfers;
 mod tray;
 mod updates;
@@ -48,6 +53,7 @@ use plikret_core::location::DataDir;
 use plikret_core::model::{Location, Profile, TransferState};
 use plikret_core::path as paths;
 use plikret_core::store::Store;
+use plikret_core::sync::BOOKMARKS;
 use plikret_core::system::{self, HIDDEN, Signal};
 use plikret_core::text::printable;
 use plikret_core::{Error, Result, msg, t};
@@ -58,6 +64,7 @@ use uuid::Uuid;
 use crate::commands::{Chosen, Do, Search};
 use crate::dialogs::{Confirmed, Dialog};
 use crate::editing::{Deed, Editing};
+use crate::ending::{Ending, Step, Work};
 use crate::engine::{Command, Engine, Event, Side, is_empty};
 use crate::files::Around;
 use crate::icons::Icon;
@@ -66,8 +73,10 @@ use crate::projects::Projects;
 use crate::settings::Settings;
 use crate::sidebar::{Lists, Sidebar};
 use crate::sites::Sites;
+use crate::tasks::Tasks;
 use crate::terminal::Terminals;
 use crate::theme::palette;
+use crate::tools::Tool;
 use crate::transfers::{TABS, Transfers};
 use crate::tray::{Tray, Wish};
 use crate::widgets::{Kind, Tone, divider, icon, icon_button, icon_text, toggle_icon};
@@ -105,6 +114,8 @@ pub enum Action {
     Draft(Uuid, Deed),
     /// A host became trusted, or the vault was unlocked when there is none.
     Settled(Option<String>, Option<Command>),
+    /// Answer to the countdown: carry the change out now, or give it up.
+    End(bool),
     /// Opens a directory below the shown one.
     Enter(Side, String),
     /// Goes up by the given number of directories.
@@ -116,6 +127,8 @@ pub enum Action {
     EditProject(Uuid),
     EditSite(Uuid),
     Toast(String, Tone),
+    /// Shows copies of the site manager in the settings.
+    Copies,
     /// Reads lists from the database again.
     Reload,
     /// The data directory changed, so the program has to be closed.
@@ -144,6 +157,7 @@ pub enum View {
     Files,
     Sites,
     Projects,
+    Tasks,
     Consents,
     History,
     Settings,
@@ -155,6 +169,7 @@ impl View {
             Self::Files => t!("app.files_view"),
             Self::Sites => t!("app.sites_view"),
             Self::Projects => t!("app.projects_view"),
+            Self::Tasks => t!("tasks.title"),
             Self::Consents => t!("app.consents_view"),
             Self::History => t!("app.history_view"),
             Self::Settings => t!("app.settings_view"),
@@ -166,6 +181,7 @@ impl View {
             Self::Files => Icon::Folder,
             Self::Sites => Icon::Server,
             Self::Projects => Icon::Layers,
+            Self::Tasks => Icon::Clock3,
             Self::Consents => Icon::ShieldCheck,
             Self::History => Icon::History,
             Self::Settings => Icon::Settings,
@@ -174,7 +190,6 @@ impl View {
 }
 
 const ARRANGEMENT: &str = "window-arrangement";
-const BOOKMARKS: &str = "bookmarks";
 const TABS_KEY: &str = "tabs";
 
 /// Places of the tabs and the number of the visible one, for both sides.
@@ -236,6 +251,7 @@ pub struct App {
     profiles: Vec<Profile>,
     sites: Sites,
     pub projects: Projects,
+    pub tasks: Tasks,
     pub transfers: Transfers,
     pub terminals: Terminals,
     sidebar: Sidebar,
@@ -299,6 +315,7 @@ impl App {
             profiles: Vec::new(),
             sites: Sites::default(),
             projects: Projects::default(),
+            tasks: Tasks::default(),
             transfers: Transfers::default(),
             terminals: Terminals::default(),
             sidebar: Sidebar::default(),
@@ -343,6 +360,7 @@ impl App {
             self.profiles = self.engine.store.profiles()?;
             self.profiles.sort_by_key(|p| (p.folder.to_lowercase(), p.name.to_lowercase()));
             self.projects.list = self.engine.store.projects()?;
+            self.tasks.reload(&self.engine)?;
             self.settings.hosts = self.engine.store.trusted_hosts()?;
             self.history.reload(&self.engine)
         };
@@ -371,7 +389,7 @@ impl App {
                         continue;
                     }
                     let after_copy = after.clone();
-                    match Review::new(&self.engine, plan, decisions, after) {
+                    match Review::new(&self.engine, *plan, decisions, after) {
                         // Only empty directories and links were chosen, so there is no file to protect.
                         Ok(review) if review.has_no_actions() => {
                             if let engine::After::Clear { root, names } = after_copy {
@@ -414,12 +432,25 @@ impl App {
                     } else if expected {
                         actions.push(Action::Toast(t!("app.stopped"), Tone::Warn));
                     } else {
-                        actions.push(Action::ask(Dialog::Report(*done)));
+                        actions.push(Action::ask(Dialog::Report(done)));
                     }
                     let panels = self.panels.iter_mut().flat_map(|t| t.all());
                     panels.filter(|p| changed.contains(&p.place.profile)).for_each(files::Panel::outdate);
                     actions.push(Action::Reload);
                 }
+                Event::Difference { path, text } => {
+                    actions.push(Action::ask(Dialog::Difference { path, text }));
+                }
+                Event::Task { id, name, result } => {
+                    actions.extend(Tasks::finished(&self.engine, id, &name, &result));
+                }
+                Event::Tool(tool) => actions.push(Action::ask(Dialog::Tool(tool))),
+                Event::Tunnel(address, tunnel) => {
+                    let text = t!("tools.tunnel_open", address = tunnel.address);
+                    self.engine.tunnels().insert((tunnel.profile, address), tunnel);
+                    actions.push(Action::Toast(text, Tone::Ok));
+                }
+                Event::Nothing => {}
                 Event::Changed(place) => {
                     let panels = self.panels.iter_mut().flat_map(|t| t.all());
                     panels.filter(|p| p.place == place).for_each(files::Panel::outdate);
@@ -582,6 +613,16 @@ impl App {
                 }
                 Action::Settled(host, retry) => self.settled(host.as_deref(), retry),
                 Action::Toast(text, tone) => self.toasts.push((Instant::now(), text, tone)),
+                Action::Copies => {
+                    self.view = View::Settings;
+                    self.settings.copies.focus = true;
+                }
+                Action::End(now) => {
+                    let ending = self.transfers.ending.take();
+                    if now {
+                        self.end(ending, ctx);
+                    }
+                }
                 Action::Reload => self.reload(),
                 Action::Moved(text) => {
                     self.closing = true;
@@ -820,6 +861,10 @@ impl App {
                 }
             }
             Do::Shell => self.shell(),
+            Do::Tunnels => {
+                let tool = Tool::Tunnels { profile: self.panels[self.active].place.profile, address: String::new() };
+                self.dialogs.push(Dialog::Tool(Box::new(tool)));
+            }
             Do::Keys => self.dialogs.push(Dialog::Keys),
             Do::About => self.dialogs.push(Dialog::About),
             // The remaining commands concern files, so the panels have to be visible first.
@@ -893,11 +938,18 @@ impl App {
                 self.sites.close_form();
                 self.panels.iter_mut().for_each(|t| t.close_profile(id));
                 self.engine.hub.close(id);
+                self.engine.tunnels().retain(|(profile, _), _| *profile != id);
             }
             Confirmed::DeleteProject(id) => store.delete_project(id)?,
+            Confirmed::DeleteTask(id) => {
+                let task = store.find_task(&id.to_string())?;
+                self.engine.vault().change(&[], &task.secrets())?;
+                store.delete_task(id)?;
+            }
             Confirmed::ForgetHost(host) => {
                 store.forget_host(&host)?;
                 self.engine.hub.disconnect();
+                self.engine.tunnels().clear();
             }
             Confirmed::Unprotect { project, target, pattern } => {
                 projects::edit_rules(&self.engine, project, &target, |t| {
@@ -936,11 +988,12 @@ impl App {
 
     /// Whether closing the program would interrupt something.
     fn is_working(&self) -> bool {
-        self.engine.is_working() || self.terminals.is_working()
+        self.engine.is_working() || self.tasks.is_working() || self.terminals.is_working()
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
         self.closing = true;
+        self.settings.copies.finish(&self.engine);
         self.engine.stop();
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
@@ -1024,7 +1077,11 @@ impl App {
         self.keep_alive();
         self.wishes(ctx);
         self.guard(ctx);
+        self.exchange();
+        let actions = self.tasks.update(&self.engine);
+        self.act(actions, ctx);
         self.transfers.update(&self.engine);
+        self.finish(ctx);
         self.tray(ctx);
         self.update(ctx);
         // Work must not wait for an answer to a question nobody can see.
@@ -1033,6 +1090,65 @@ impl App {
         }
         if self.engine.is_working() {
             ctx.request_repaint_after(Duration::from_millis(if self.hidden { 1000 } else { 200 }));
+        }
+    }
+
+    /// Reacts to the end of all transfers in the chosen way.
+    fn finish(&mut self, ctx: &egui::Context) {
+        let work = Work {
+            busy: self.engine.is_working() || self.engine.queue.totals().waiting > 0,
+            paused: self.transfers.is_paused(),
+        };
+        match self.transfers.ending.update(work, Instant::now()) {
+            Step::None => {}
+            Step::Notify => ending::notify(&self.transfers.summary(&self.engine)),
+            Step::Ask(ending, until) => {
+                self.reveal(ctx);
+                self.dialogs.push(Dialog::Countdown { ending, until });
+            }
+            Step::Withdraw => self.dialogs.retain(|d| !matches!(d, Dialog::Countdown { .. })),
+            Step::Carry(ending) => {
+                self.dialogs.retain(|d| !matches!(d, Dialog::Countdown { .. }));
+                self.end(ending, ctx);
+            }
+        }
+    }
+
+    fn end(&mut self, ending: Ending, ctx: &egui::Context) {
+        let done = match ending {
+            Ending::Sleep => system::sleep(),
+            Ending::ShutDown => system::shut_down(),
+            Ending::Nothing | Ending::Notify => return,
+        };
+        match done {
+            Ok(()) if ending == Ending::ShutDown => self.quit(ctx),
+            Ok(()) => {}
+            Err(e) => self.dialogs.push(Dialog::problem(e.message().to_string())),
+        }
+    }
+
+    /// Exchanges the site manager with other computers.
+    fn exchange(&mut self) {
+        let editing = self.view == View::Sites && self.sites.is_editing();
+        let calm = !editing && self.dialogs.is_empty();
+        let update = self.settings.copies.update(&self.engine, calm);
+        let now = Instant::now();
+        self.toasts.extend(update.messages.into_iter().map(|(text, tone)| (now, text, tone)));
+        if !update.changed {
+            return;
+        }
+        // The form shows the previous version, and saving it would undo the change.
+        self.sites.close_form();
+        let read = self.engine.store.setting(BOOKMARKS).map(|b| self.bookmarks = b.unwrap_or_default());
+        if let Err(e) = read.and_then(|()| self.settings.refresh(&self.engine)) {
+            self.dialogs.push(Dialog::problem(e.message().to_string()));
+        }
+        self.reload();
+        let left: Vec<_> = self.profiles.iter().map(|p| p.id).collect();
+        let open: Vec<_> = self.panels.iter().flat_map(|t| t.profiles()).filter(|id| !left.contains(id)).collect();
+        for id in open {
+            self.panels.iter_mut().for_each(|t| t.close_profile(id));
+            self.engine.hub.close(id);
         }
     }
 
@@ -1088,6 +1204,8 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.dialogs.push(Dialog::confirm(t!("app.quit_question"), None, Confirmed::Quit));
             } else {
+                self.settings.copies.finish(&self.engine);
+                self.tasks.stop();
                 self.engine.stop();
             }
         }
@@ -1196,16 +1314,19 @@ impl App {
             }
             self.heading(ui, actions);
             // Long rows of a form are hard to follow in a wide window.
-            if matches!(self.view, View::Projects | View::Settings) {
+            if matches!(self.view, View::Projects | View::Tasks | View::Settings) {
                 ui.set_max_width(ui.available_width().min(900.0));
             }
             match self.view {
                 View::Files => {}
                 View::Sites => self.sites.show(ui, &self.engine, &self.profiles, actions),
                 View::Projects => self.projects.show(ui, &self.engine, &self.profiles, actions),
+                View::Tasks => self.tasks.show(ui, &self.engine, &self.profiles, actions),
                 View::Consents => self.history.show_waiting(ui, &self.engine, actions),
                 View::History => self.history.show(ui, &self.engine, actions),
-                View::Settings => self.settings.show(ui, &mut self.editing, &self.engine, actions),
+                View::Settings => {
+                    self.settings.show(ui, &mut self.editing, &self.engine, &self.profiles, actions);
+                }
             }
         });
         // Without a system frame the edge has to be visible on a similar background.
@@ -1312,7 +1433,7 @@ impl App {
 
         if open {
             let grip = Rect::from_min_max(pos2(dock.left(), dock.top() - gap), dock.right_top());
-            let response = ui.interact(grip, egui::Id::unique("dock-grip"), Sense::drag());
+            let response = ui.interact(grip, egui::Id::unique("dock-grip"), Sense::DRAG);
             if let (true, Some(at)) = (response.dragged(), response.interact_pointer_pos()) {
                 self.arrangement.dock_height = (dock.bottom() - at.y - gap / 2.0).clamp(120.0, limit);
             }
@@ -1323,7 +1444,7 @@ impl App {
         let left = Rect::from_min_size(rest.min, vec2((width * self.arrangement.split).round(), rest.height()));
         let right = Rect::from_min_max(pos2(left.right() + grip_width, rest.top()), rest.max);
         let grip = Rect::from_min_max(left.right_top(), right.left_bottom());
-        let response = ui.interact(grip, egui::Id::unique("panel-grip"), Sense::click_and_drag());
+        let response = ui.interact(grip, egui::Id::unique("panel-grip"), Sense::CLICK | Sense::DRAG);
         if response.double_clicked() {
             self.arrangement.split = 0.5;
         } else if let (true, Some(at)) = (response.dragged(), response.interact_pointer_pos()) {

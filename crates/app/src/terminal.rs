@@ -22,6 +22,7 @@ use crate::engine::{Command, Engine};
 use crate::files::tone;
 use crate::icons::Icon;
 use crate::theme::{palette, semibold};
+use crate::tools::{self, Tool};
 use crate::widgets::{Kind, badge, button, focus_ring, hint, icon_button, menu_item};
 
 /// Rows kept above the visible part.
@@ -234,6 +235,12 @@ impl Terminals {
             && let Some((_, place)) = offer
         {
             actions.push(Action::Send(Command::Shell { place: place.clone() }));
+        }
+        let current = self.list.get(self.current).filter(|t| !lock(&t.state).ended).map(|t| t.id);
+        if icon_button(ui, Icon::FileCode, 26.0, current.is_some(), &t!("tools.snippets")).clicked()
+            && let Some(terminal) = current
+        {
+            actions.push(tools::ask(Tool::Snippets { terminal, name: String::new(), command: String::new() }));
         }
         let mut closed = None;
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

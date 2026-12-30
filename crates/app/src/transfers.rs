@@ -14,12 +14,16 @@ use uuid::Uuid;
 use crate::Action;
 use crate::commands::Do;
 use crate::editing::Editing;
+use crate::ending::{Ending, Watch};
 use crate::engine::Engine;
 use crate::files::file_icon;
 use crate::icons::Icon;
 use crate::terminal::Terminals;
 use crate::theme::{palette, semibold};
-use crate::widgets::{cell, cell_with, focus_ring, icon, icon_button, local_time, menu_item, progress};
+use crate::widgets::{
+    Kind, Tone, badge, cell, cell_with, focus_ring, icon, icon_button, icon_text, local_time, menu_item, progress,
+    toggle_icon,
+};
 
 const ROW: f32 = 30.0;
 /// Height of the bar with tabs, visible also when the list is hidden.
@@ -74,6 +78,7 @@ pub struct Transfers {
     /// Speed of single transfers.
     single: HashMap<Uuid, f64>,
     pub speeds: VecDeque<Speed>,
+    pub ending: Watch,
 }
 
 impl Default for Transfers {
@@ -85,6 +90,7 @@ impl Default for Transfers {
             measured: None,
             single: HashMap::new(),
             speeds: VecDeque::new(),
+            ending: Watch::default(),
         }
     }
 }
@@ -139,8 +145,57 @@ impl Transfers {
         if s.running + s.waiting == 0 {
             return t!("app.queue_idle");
         }
+        if s.running == 0 && s.delayed > 0 {
+            return t!("flow.waiting", count = s.delayed);
+        }
         let speed: f64 = self.single.values().sum();
         t!("app.queue_status", count = s.running + s.waiting, left = size(s.bytes_left), speed = size(speed as u64))
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.list.iter().any(|t| t.state == TransferState::Paused)
+    }
+
+    /// Text of the notification shown after the work.
+    pub fn summary(&self, engine: &Engine) -> String {
+        match engine.queue.totals().attention {
+            0 => t!("ending.done"),
+            count => t!("ending.done_with_problems", count),
+        }
+    }
+
+    /// Failed transfers grouped by their reason, the most frequent first.
+    fn reasons(&self) -> Vec<(usize, String)> {
+        let mut counts = std::collections::BTreeMap::<i32, usize>::new();
+        for t in self.list.iter().filter(|t| Tab::Problems.contains(t.state)) {
+            *counts.entry(t.code.unwrap_or(if t.state == TransferState::Conflict { 4 } else { 1 })).or_default() += 1;
+        }
+        let mut reasons: Vec<_> = counts.into_iter().map(|(code, count)| (count, reason(code))).collect();
+        reasons.sort_by_key(|r| std::cmp::Reverse(r.0));
+        reasons
+    }
+
+    /// Shows what failed and lets the user repeat it.
+    fn problems(&self, ui: &mut Ui, engine: &Engine, actions: &mut Vec<Action>) {
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(12.0);
+            let failed = self.list.iter().any(|t| t.state == TransferState::Failed);
+            let sign = (Icon::RefreshCw, None);
+            if icon_text(ui, failed, sign, &t!("flow.repeat_failed"), Kind::Secondary, 27.0).clicked() {
+                actions.push(Action::after(engine.inside(|| engine.queue.repeat_failed())));
+            }
+            if icon_text(ui, true, (Icon::Copy, None), &t!("flow.copy_list"), Kind::Ghost, 27.0).clicked() {
+                let lines = self.list.iter().filter(|t| Tab::Problems.contains(t.state)).map(|t| {
+                    let error = t.error.as_ref().map_or_else(|| t.state.label(), ToString::to_string);
+                    format!("{}\t{}", printable(&t.target.path), printable(&error))
+                });
+                ui.copy_text(lines.collect::<Vec<_>>().join("\n"));
+            }
+            for (count, reason) in self.reasons() {
+                badge(ui, &format!("{count} × {reason}"), Tone::Danger);
+            }
+        });
     }
 
     /// Changes all transfers that are in one of the given states.
@@ -189,10 +244,14 @@ impl Transfers {
             ui.centered_and_justified(|ui| crate::widgets::hint(ui, &text));
             return;
         }
+        if self.tab == Tab::Problems {
+            self.problems(ui, engine, actions);
+        }
         self.header(ui);
         ScrollArea::vertical().id_salt("queue").auto_shrink(false).show_rows(ui, ROW, shown.len(), |ui, range| {
             for i in range {
-                self.row(ui, &self.list[shown[i]], engine, actions);
+                let after = shown.get(i + 1).map(|&n| self.list[n].id);
+                self.row(ui, &self.list[shown[i]], after, engine, actions);
             }
         });
     }
@@ -260,6 +319,18 @@ impl Transfers {
                 (Do::Resume, any(&[Paused, Failed, Cancelled])),
                 (Do::Pause, any(&[Queued, Running])),
             ];
+            let current = self.ending.chosen;
+            let name = format!("{}: {}", t!("ending.title"), current.label());
+            let clock = toggle_icon(ui, Icon::Clock3, 28.0, true, current != Ending::Nothing, &name);
+            egui::Popup::menu(&clock).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for ending in Ending::ALL {
+                    let sign = if ending == current { Icon::Check } else { ending.icon() };
+                    if menu_item(ui, sign, &ending.label(), "") {
+                        self.ending.chosen = ending;
+                    }
+                }
+            });
             for (command, enabled) in buttons {
                 if icon_button(ui, command.icon(), 28.0, enabled, &command.label()).clicked() {
                     actions.push(Action::Do(command));
@@ -287,10 +358,11 @@ impl Transfers {
         }
     }
 
-    fn row(&self, ui: &mut Ui, t: &Transfer, engine: &Engine, actions: &mut Vec<Action>) {
+    fn row(&self, ui: &mut Ui, t: &Transfer, after: Option<Uuid>, engine: &Engine, actions: &mut Vec<Action>) {
         use TransferState::{Cancelled, Conflict, Done, Failed, Paused, Queued, Running, Skipped, Uncertain};
         let p = palette(ui.ctx());
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+        let sense = if t.state == Queued { Sense::click_and_drag() } else { Sense::click() };
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), sense);
         let name = t.target.path.rsplit('/').next().unwrap_or(&t.target.path);
         response.widget_info(|| {
             WidgetInfo::labeled(Role::ListItem, true, format!("{} {}", t.target.path, t.state.label()))
@@ -349,10 +421,41 @@ impl Transfers {
             || format!("{}\n{}", printable(&t.source.path), printable(&t.target.path)),
             |e| format!("{}\n{e}", printable(&t.target.path)),
         );
+        if t.state == Queued {
+            response.dnd_set_drag_payload(Dragged(t.id));
+            if response.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            }
+            // The upper half of a row means the place before it.
+            let above = ui.input(|i| i.pointer.interact_pos()).is_some_and(|at| at.y < rect.center().y);
+            if response.dnd_hover_payload::<Dragged>().is_some() {
+                let y = if above { rect.top() } else { rect.bottom() };
+                ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, p.accent));
+            }
+            if let Some(dragged) = response.dnd_release_payload::<Dragged>() {
+                let before = if above { Some(t.id) } else { after };
+                if dragged.0 != t.id && before != Some(dragged.0) {
+                    actions.push(Action::after(engine.inside(|| engine.queue.move_before(&[dragged.0], before))));
+                }
+            }
+        }
         let response = response.on_hover_text(full);
         response.context_menu(|ui| {
-            if t.state == Queued && menu_item(ui, Icon::ArrowUp, &t!("app.first"), "") {
-                actions.push(run(&|ids| engine.queue.prioritize(ids, 1)));
+            if t.state == Queued {
+                let waiting: Vec<Uuid> = self.list.iter().filter(|t| t.state == Queued).map(|t| t.id).collect();
+                let at = waiting.iter().position(|id| *id == t.id).unwrap_or(0);
+                let (first, last) = (at == 0, at + 1 == waiting.len());
+                let moves = [
+                    (!first, Icon::ArrowUp, t!("app.first"), waiting.first().copied()),
+                    (!first, Icon::ChevronUp, t!("flow.earlier"), waiting.get(at.saturating_sub(1)).copied()),
+                    (!last, Icon::ChevronDown, t!("flow.later"), waiting.get(at + 2).copied()),
+                    (!last, Icon::ArrowDown, t!("flow.last"), None),
+                ];
+                for (possible, sign, name, before) in moves {
+                    if possible && menu_item(ui, sign, &name, "") {
+                        actions.push(run(&|ids| engine.queue.move_before(ids, before)));
+                    }
+                }
             }
             if menu_item(ui, Icon::Copy, &t!("app.copy_path"), "") {
                 ui.copy_text(t.target.path.clone());
@@ -457,6 +560,21 @@ pub fn journal(ui: &mut Ui, events: &[Event]) {
             response.on_hover_text(format!("{}\n{}", printable(&e.path), printable(&detail)));
         }
     });
+}
+
+/// Transfer that is being moved in the queue.
+struct Dragged(Uuid);
+
+/// Name of a group of errors with the same exit code.
+fn reason(code: i32) -> String {
+    match code {
+        2 => t!("flow.reason_missing"),
+        3 => t!("flow.reason_connection"),
+        4 => t!("flow.reason_conflict"),
+        5 => t!("flow.reason_locked"),
+        7 => t!("flow.reason_content"),
+        _ => t!("flow.reason_files"),
+    }
 }
 
 fn rank(state: TransferState) -> u8 {

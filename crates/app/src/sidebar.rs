@@ -75,7 +75,7 @@ impl Sidebar {
         filter.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, t!("app.filter_sites")));
 
         let charted = speeds.iter().any(|s| s.up + s.down > 0.0);
-        let bottom = 3.0 * ROW + 12.0 + if charted { 84.0 } else { 0.0 };
+        let bottom = 4.0 * ROW + 12.0 + if charted { 84.0 } else { 0.0 };
         let height = (ui.available_height() - bottom).max(80.0);
         ScrollArea::vertical().id_salt("places").max_height(height).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -92,7 +92,9 @@ impl Sidebar {
         if charted {
             chart(ui, speeds);
         }
-        for (view, count) in [(View::Consents, lists.waiting), (View::History, 0), (View::Settings, 0)] {
+        for (view, count) in
+            [(View::Tasks, 0), (View::Consents, lists.waiting), (View::History, 0), (View::Settings, 0)]
+        {
             let name = view.label();
             let row = Row {
                 icon: view.icon(),

@@ -22,7 +22,7 @@ use crate::engine::{Command, Side};
 use crate::icons::Icon;
 use crate::sites::full_name;
 use crate::theme::{palette, semibold};
-use crate::widgets::{badge, cell_with, focus_ring, icon, icon_button, input, menu_item, toggle_icon};
+use crate::widgets::{badge, cell_with, focus_ring, icon, icon_button, input, menu_item, named, toggle_icon};
 
 const HEIGHT: f32 = 44.0;
 const WIDEST: f32 = 210.0;
@@ -308,6 +308,7 @@ impl Tabs {
     fn choose(&mut self, ui: &mut Ui, profiles: &[Profile], actions: &mut Vec<Action>) {
         ui.set_width(300.0);
         let field = ui.add(input(&mut self.site_filter).hint_text(t!("app.search")).desired_width(f32::INFINITY));
+        let field = named(field, &t!("app.search"));
         if !field.has_focus() && ui.memory(|m| m.focused().is_none()) {
             field.request_focus();
         }

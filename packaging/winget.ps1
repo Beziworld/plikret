@@ -15,18 +15,20 @@ $version = (Select-String -Path $cargo -Pattern '^version = "(.+)"').Matches[0].
 $installer = "$Dist\Plikret-$version-setup.exe"
 if (-not (Test-Path $installer)) { throw "Build the installer first: $installer" }
 $sum = (Get-FileHash $installer -Algorithm SHA256).Hash
+# Without the name of the entry in Windows winget does not recognise an installed program.
+$id = (Select-String -Path "$PSScriptRoot\plikret.iss" -Pattern '#define Id "(\{.+\})"').Matches[0].Groups[1].Value
 $site = 'https://github.com/Beziworld/plikret'
 $out = "$Dist\winget"
 New-Item $out -ItemType Directory -Force | Out-Null
 
 function Write-Manifest([string]$Suffix, [string]$Type, [string]$Body) {
     $text = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.$Type.1.6.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.$Type.1.28.0.schema.json
 PackageIdentifier: Beziworld.Plikret
 PackageVersion: $version
 $Body
 ManifestType: $Type
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
 "@
     Set-Content "$out\Beziworld.Plikret$Suffix.yaml" $text -Encoding utf8
 }
@@ -38,6 +40,7 @@ MinimumOSVersion: 10.0.17763.0
 InstallerType: inno
 Scope: user
 UpgradeBehavior: install
+ProductCode: '${id}_is1'
 ReleaseDate: $(Get-Date -Format 'yyyy-MM-dd')
 Installers:
 - Architecture: x64

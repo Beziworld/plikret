@@ -67,6 +67,6 @@ The signing key is the secret `PLIKRET_SIGNING_KEY` in the environment `release`
 
 `packaging/build.ps1` also makes Authenticode signatures when `PLIKRET_CERTIFICATE` holds the thumbprint of a code signing certificate. The release workflow does not set it, because the step that gives the runner access to the certificate depends on its provider.
 
-After a release is published, `packaging/winget.ps1` creates and validates the manifest for `winget`.
+After a release is published, `packaging/winget.ps1` creates and validates the manifest for `winget`. Start the `Winget` workflow by hand before submitting it: it installs, starts and removes the published version on a clean computer.
 
 [Data formats](docs/en/formats.md) lists the rules for changing stored data and JSON output. Files in `crates/core/tests/data` were made by released versions, so never regenerate them.

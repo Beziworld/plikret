@@ -1,39 +1,102 @@
+# Installs a published release with winget on a clean computer, before its manifest is submitted.
 name: Winget
+
 on:
   push:
     branches: [task-winget-check]
+  workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
-  look:
+  install:
     runs-on: windows-latest
     timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        winget: [new, old]
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - if: matrix.winget == 'new'
-        shell: pwsh
+      # Runners come with an old winget that does not know the current schema.
+      - name: Update winget
         run: |
           Install-Module Microsoft.WinGet.Client -Force -Scope CurrentUser
           Repair-WinGetPackageManager -Latest -Force
+          winget --version
+      - name: Create the manifest from the published installer
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "VERSION=$version" >> $env:GITHUB_ENV
+          New-Item dist -ItemType Directory -Force | Out-Null
+          $file = "Plikret-$version-setup.exe"
+          Invoke-WebRequest "https://github.com/Beziworld/plikret/releases/download/v$version/$file" -OutFile "dist/$file"
+          winget --version
+          ./packaging/winget.ps1 -Dist "$PWD/dist"
+          Get-Content dist/winget/*.yaml
+      - name: Install
+        id: install
+        run: |
+          winget settings --enable LocalManifestFiles
+          # A file named by a local manifest counts as downloaded from the internet, and SmartScreen then waits
+          # for a click when it has no Authenticode signature.
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+          New-Item $policy -Force | Out-Null
+          Set-ItemProperty $policy EnableSmartScreen 0 -Type DWord
+          $types = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Associations'
+          New-Item $types -Force | Out-Null
+          Set-ItemProperty $types LowRiskFileTypes '.exe'
+          winget install --manifest dist/winget --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE) { throw "winget install ended with $LASTEXITCODE" }
+      - name: Check the installed program
+        run: |
+          $keys = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          $entry = @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Plikret')
+          $entry | Format-List PSPath, DisplayName, DisplayVersion, Publisher, InstallLocation
+          if ($entry.Count -ne 1) { throw "Expected one entry, found $($entry.Count)" }
+          if ($entry[0].DisplayVersion -ne $env:VERSION) { throw 'Windows shows a different version' }
+          $dir = $entry[0].InstallLocation
+          "DIR=$dir" >> $env:GITHUB_ENV
+          Get-ChildItem $dir | Format-Table Name, Length
+          $shown = & (Join-Path $dir 'plikret.exe') --version
+          if ($shown -ne "plikret $env:VERSION") { throw "The program shows: $shown" }
+          winget list --name Plikret --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE) { throw 'winget does not see the program' }
+      - name: Start the window
+        run: |
+          $app = Start-Process (Join-Path $env:DIR 'plikret-app.exe') -PassThru
+          Start-Sleep 10
+          if ($app.HasExited) { throw "The window ended with $($app.ExitCode)" }
+          & (Join-Path $env:DIR 'plikret-app.exe') --quit | Out-Null
+          if (-not $app.WaitForExit(20000)) { throw 'The program did not close' }
+      - name: Uninstall
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          winget uninstall --manifest dist/winget --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE) { throw "winget uninstall ended with $LASTEXITCODE" }
+          Start-Sleep 5
+          if (Test-Path (Join-Path $env:DIR 'plikret-app.exe')) { throw 'The program is still there' }
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - shell: pwsh
         run: |
-          winget --version
+          Install-Module Microsoft.WinGet.Client -Force -Scope CurrentUser
+          Repair-WinGetPackageManager -Latest -Force
           New-Item dist -ItemType Directory -Force | Out-Null
           Invoke-WebRequest https://github.com/Beziworld/plikret/releases/download/v0.2.0/Plikret-0.2.0-setup.exe -OutFile dist/Plikret-0.2.0-setup.exe
-          try { ./packaging/winget.ps1 -Dist "$PWD/dist" | Out-Null } catch { "$_" }
+          ./packaging/winget.ps1 -Dist "$PWD/dist" | Out-Null
           winget settings --enable LocalManifestFiles
-          $p = Start-Process winget "install --manifest dist/winget --accept-package-agreements --accept-source-agreements --disable-interactivity --verbose-logs" -PassThru -NoNewWindow
-          $done = $p.WaitForExit(75000)
-          "finished: $done code: $(if ($done) { $p.ExitCode })"
-          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'setup|plikret|icacls|cmd|consent|winget|WindowsPackage' -or $_.CommandLine -match 'plikret-0|is-' } | ForEach-Object { "PROC $($_.ProcessId) <- $($_.ParentProcessId) $($_.Name) | $($_.CommandLine)" }
-          Get-Process | Where-Object MainWindowTitle | ForEach-Object { "WINDOW $($_.Id) $($_.Name) '$($_.MainWindowTitle)' $($_.Responding)" }
-          Test-Path 'D:\Program Files\Plikret\plikret.exe'
-          Get-ChildItem "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller*\LocalState\DiagOutputDir" -File | Sort-Object LastWriteTime | Select-Object -Last 3 | ForEach-Object {
-            "==== $($_.Name)"
-            $s = [IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite, Delete')
-            [IO.StreamReader]::new($s).ReadToEnd() -split "`n" | Select-Object -Last 60
-          }
+          $p = Start-Process winget "install --manifest dist/winget --accept-package-agreements --accept-source-agreements --disable-interactivity" -PassThru
+          "finished: $($p.WaitForExit(30000))"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $i = [Drawing.Bitmap]::new($b.Width, $b.Height)
+          [Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $b.Size); $i.Save("$PWD\screen.png")
+          $c = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $p.Id)
+          [Windows.Automation.AutomationElement]::RootElement.FindAll('Descendants', $c) | ForEach-Object { "TEXT $($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)'" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: screen, path: screen.png, retention-days: 1 }

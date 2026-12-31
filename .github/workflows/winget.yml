@@ -2,8 +2,6 @@
 name: Winget
 
 on:
-  push:
-    branches: [task-winget-check]
   workflow_dispatch:
 
 permissions:

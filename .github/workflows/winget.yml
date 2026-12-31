@@ -18,6 +18,12 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Runners come with an old winget that does not know the current schema.
+      - name: Update winget
+        run: |
+          Install-Module Microsoft.WinGet.Client -Force -Scope CurrentUser
+          Repair-WinGetPackageManager -Latest -Force
+          winget --version
       - name: Create the manifest from the published installer
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -29,6 +35,7 @@ jobs:
           ./packaging/winget.ps1 -Dist "$PWD/dist"
           Get-Content dist/winget/*.yaml
       - name: Install
+        id: install
         run: |
           winget settings --enable LocalManifestFiles
           winget install --manifest dist/winget --accept-package-agreements --accept-source-agreements --disable-interactivity
@@ -55,7 +62,7 @@ jobs:
           & (Join-Path $env:DIR 'plikret-app.exe') --quit | Out-Null
           if (-not $app.WaitForExit(20000)) { throw 'The program did not close' }
       - name: Uninstall
-        if: always()
+        if: always() && steps.install.outcome == 'success'
         run: |
           winget uninstall --manifest dist/winget --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE) { throw "winget uninstall ended with $LASTEXITCODE" }

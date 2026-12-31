@@ -334,8 +334,14 @@ impl Store {
 
     pub fn save_transfers(&self, owner: &str, transfers: &[Transfer]) -> Result<()> {
         self.transaction(|tx| {
-            let mut insert =
-                tx.prepare_cached("INSERT OR REPLACE INTO transfers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+            // An existing row is updated in place: its number decides the order
+            // of transfers created within the same millisecond.
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO transfers (id, job, owner, state, priority, created, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO UPDATE SET job = excluded.job, owner = excluded.owner, state = excluded.state,
+                 priority = excluded.priority, created = excluded.created, data = excluded.data",
+            )?;
             for t in transfers {
                 insert.execute(params![
                     t.id.to_string(),
@@ -844,6 +850,20 @@ mod tests {
         assert!(s.recover_transfers("cli").unwrap().is_empty());
         let list = s.recover_transfers("okno").unwrap();
         assert_eq!((list[0].state, list[0].offset), (TransferState::Paused, 5));
+    }
+
+    #[test]
+    fn saving_a_transfer_again_keeps_its_place() {
+        let s = Store::in_memory().unwrap();
+        let loc = |p: &str| Location { profile: None, path: p.into() };
+        let mut list = ["a", "b", "c"].map(|name| Transfer::new(Uuid::new_v4(), loc(name), loc(name), 1));
+        // Transfers of one job are often created within the same millisecond.
+        let created = list[0].created;
+        list.iter_mut().for_each(|t| t.created = created);
+        s.save_transfers("test", &list).unwrap();
+        list[0].offset = 1;
+        s.save_transfers("test", &list[..1]).unwrap();
+        assert_eq!(s.transfers("test").unwrap(), list);
     }
 
     #[test]

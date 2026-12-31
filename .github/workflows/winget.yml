@@ -11,26 +11,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [SILENT, VERYSILENT]
+        winget: [new, old]
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - if: matrix.winget == 'new'
+        shell: pwsh
+        run: |
+          Install-Module Microsoft.WinGet.Client -Force -Scope CurrentUser
+          Repair-WinGetPackageManager -Latest -Force
       - shell: pwsh
         run: |
-          Invoke-WebRequest https://github.com/Beziworld/plikret/releases/download/v0.2.0/Plikret-0.2.0-setup.exe -OutFile setup.exe
-          $p = Start-Process "$PWD\setup.exe" "/SP- /${{ matrix.mode }} /SUPPRESSMSGBOXES /NORESTART /LOG=$PWD\setup.log" -PassThru
+          winget --version
+          New-Item dist -ItemType Directory -Force | Out-Null
+          Invoke-WebRequest https://github.com/Beziworld/plikret/releases/download/v0.2.0/Plikret-0.2.0-setup.exe -OutFile dist/Plikret-0.2.0-setup.exe
+          try { ./packaging/winget.ps1 -Dist "$PWD/dist" | Out-Null } catch { "$_" }
+          winget settings --enable LocalManifestFiles
+          $p = Start-Process winget "install --manifest dist/winget --accept-package-agreements --accept-source-agreements --disable-interactivity --verbose-logs" -PassThru -NoNewWindow
           $done = $p.WaitForExit(75000)
           "finished: $done code: $(if ($done) { $p.ExitCode })"
-          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'setup|plikret|icacls|cmd|consent' } | Format-List ProcessId, ParentProcessId, Name, CommandLine
-          Get-Process | Where-Object MainWindowTitle | Format-Table Id, Name, MainWindowTitle, Responding
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $i = [Drawing.Bitmap]::new($b.Width, $b.Height)
-          try { [Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $b.Size); $i.Save("$PWD\screen.png") } catch { "$_" }
-          Copy-Item setup.log log.txt; Get-Content log.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: look-${{ matrix.mode }}
-          path: |
-            screen.png
-            log.txt
-          retention-days: 1
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'setup|plikret|icacls|cmd|consent|winget|WindowsPackage' -or $_.CommandLine -match 'plikret-0|is-' } | ForEach-Object { "PROC $($_.ProcessId) <- $($_.ParentProcessId) $($_.Name) | $($_.CommandLine)" }
+          Get-Process | Where-Object MainWindowTitle | ForEach-Object { "WINDOW $($_.Id) $($_.Name) '$($_.MainWindowTitle)' $($_.Responding)" }
+          Test-Path 'D:\Program Files\Plikret\plikret.exe'
+          Get-ChildItem "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller*\LocalState\DiagOutputDir" -File | Sort-Object LastWriteTime | Select-Object -Last 3 | ForEach-Object {
+            "==== $($_.Name)"
+            $s = [IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+            [IO.StreamReader]::new($s).ReadToEnd() -split "`n" | Select-Object -Last 60
+          }

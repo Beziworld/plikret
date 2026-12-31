@@ -76,27 +76,3 @@ jobs:
           if ($LASTEXITCODE) { throw "winget uninstall ended with $LASTEXITCODE" }
           Start-Sleep 5
           if (Test-Path (Join-Path $env:DIR 'plikret-app.exe')) { throw 'The program is still there' }
-  look:
-    runs-on: windows-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - shell: pwsh
-        run: |
-          Install-Module Microsoft.WinGet.Client -Force -Scope CurrentUser
-          Repair-WinGetPackageManager -Latest -Force
-          New-Item dist -ItemType Directory -Force | Out-Null
-          Invoke-WebRequest https://github.com/Beziworld/plikret/releases/download/v0.2.0/Plikret-0.2.0-setup.exe -OutFile dist/Plikret-0.2.0-setup.exe
-          ./packaging/winget.ps1 -Dist "$PWD/dist" | Out-Null
-          winget settings --enable LocalManifestFiles
-          $p = Start-Process winget "install --manifest dist/winget --accept-package-agreements --accept-source-agreements --disable-interactivity" -PassThru
-          "finished: $($p.WaitForExit(30000))"
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
-          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $i = [Drawing.Bitmap]::new($b.Width, $b.Height)
-          [Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $b.Size); $i.Save("$PWD\screen.png")
-          $c = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $p.Id)
-          [Windows.Automation.AutomationElement]::RootElement.FindAll('Descendants', $c) | ForEach-Object { "TEXT $($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)'" }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: screen, path: screen.png, retention-days: 1 }

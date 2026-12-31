@@ -21,12 +21,12 @@ New-Item $out -ItemType Directory -Force | Out-Null
 
 function Write-Manifest([string]$Suffix, [string]$Type, [string]$Body) {
     $text = @"
-# yaml-language-server: `$schema=https://aka.ms/winget-manifest.$Type.1.6.0.schema.json
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.$Type.1.28.0.schema.json
 PackageIdentifier: Beziworld.Plikret
 PackageVersion: $version
 $Body
 ManifestType: $Type
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
 "@
     Set-Content "$out\Beziworld.Plikret$Suffix.yaml" $text -Encoding utf8
 }

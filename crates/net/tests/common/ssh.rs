@@ -71,7 +71,8 @@ impl SshServer {
         let base = unix(dir.path());
         let config = format!(
             "Port {port}\nListenAddress 127.0.0.1\nHostKey \"{base}/host\"\nAuthorizedKeysFile \"{base}/authorized\"\n\
-             StrictModes no\nPidFile none\nMaxStartups 100\nMaxSessions 100\nSubsystem sftp internal-sftp\nAllowTcpForwarding yes\n"
+             StrictModes no\nPidFile none\nMaxStartups 100\nMaxSessions 100\nSubsystem sftp internal-sftp\nAllowTcpForwarding yes\n\
+             SetEnv MSYS=winsymlinks:sys \"PATH={base}/bin:/usr/bin:/bin\"\n"
         );
         std::fs::write(dir.path().join("config"), &config).unwrap();
         let child = Self::spawn(dir.path(), port);
@@ -96,6 +97,13 @@ impl SshServer {
         let _ = child.kill();
         let _ = child.wait();
         panic!("sshd did not start: {}", std::fs::read_to_string(dir.join("log")).unwrap());
+    }
+
+    /// Adds a program that can be started by commands.
+    pub fn program(&self, name: &str, script: &str) {
+        let bin = self.dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(name), format!("#!/bin/sh\n{script}\n")).unwrap();
     }
 
     pub fn stop(&mut self) {

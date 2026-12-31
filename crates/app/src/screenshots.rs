@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use egui::accesskit::Action as Known;
 use egui::{Context, ThemePreference, ViewportCommand};
 use plikret_core::i18n::{self, Language};
 use plikret_core::model::{Environment, Location};
@@ -17,8 +18,10 @@ use plikret_net::local;
 
 use crate::commands::Do;
 use crate::dialogs::Dialog;
+use crate::ending::Ending;
 use crate::engine::Command;
 use crate::terminal::Terminals;
+use crate::tools::{Task, Tool};
 use crate::transfers::Tab;
 use crate::{Action, App, View};
 
@@ -86,9 +89,55 @@ const STEPS: &[(&str, Setup)] = &[
             app.sites.edit(p, &app.engine);
         }
     }),
-    ("06-projects", |app, _| {
+    ("06-projects", |app, ctx| {
+        for mut project in app.engine.store.projects().unwrap_or_default() {
+            if let Some(target) = project.targets.values_mut().next() {
+                target.steps.before = vec!["php artisan down".into()];
+                target.steps.after = vec!["php artisan migrate --force".into(), "php artisan up".into()];
+            }
+            let _ = app.engine.store.save_project(&project);
+        }
+        app.act(vec![Action::Reload], ctx);
         app.view = View::Projects;
         app.projects.select_first();
+    }),
+    ("06-tasks", |app, ctx| {
+        app.view = View::Tasks;
+        app.tasks.save_example(&app.engine.store, app.profiles.first().map(|p| p.id));
+        app.act(vec![Action::Reload], ctx);
+    }),
+    ("06-task", |app, _| app.tasks.show_example(app.profiles.first().map(|p| p.id))),
+    ("06-find", |app, _| {
+        app.view = View::Files;
+        app.dialogs.push(Dialog::Tool(Box::new(Tool::find(app.panels[1].place.clone()))));
+    }),
+    ("06-modes", |app, _| {
+        let (parent, names) = (app.panels[1].place.clone(), vec!["app".to_owned(), "artisan".to_owned()]);
+        tool(app, Tool::modes(parent, names, 0o755, true));
+    }),
+    ("06-tunnels", |app, _| {
+        let profile = app.panels[1].place.profile;
+        tool(app, Tool::Tunnels { profile, address: "3307:127.0.0.1:3306".into() });
+    }),
+    ("06-preview", |app, _| {
+        app.dialogs.clear();
+        let mut place = app.panels[1].place.clone();
+        place.path = format!("{}/composer.json", place.path);
+        app.engine.send(Command::Tool(Box::new(Task::Preview { place })));
+    }),
+    ("06-difference", |app, _| {
+        app.dialogs.clear();
+        let text = plikret_core::text::unified("a: 1\nb: 2\nc: 3\n", "a: 1\nb: 5\nc: 3\nd: 4\n", "server", "local");
+        app.dialogs.push(Dialog::Difference { path: "config/app.yaml".into(), text });
+    }),
+    ("06-countdown", |app, _| {
+        app.dialogs.clear();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        app.dialogs.push(Dialog::Countdown { ending: Ending::Sleep, until });
+    }),
+    ("06-copies", |app, ctx| {
+        app.dialogs.clear();
+        app.act(vec![Action::Copies], ctx);
     }),
     ("07-consents", |app, _| app.view = View::Consents),
     ("08-history", |app, _| app.view = View::History),
@@ -109,6 +158,12 @@ const STEPS: &[(&str, Setup)] = &[
         app.view = View::Settings;
     }),
 ];
+
+/// Replaces the open dialog with a tool.
+fn tool(app: &mut App, tool: Tool) {
+    app.dialogs.clear();
+    app.dialogs.push(Dialog::Tool(Box::new(tool)));
+}
 
 fn open(app: &mut App, ctx: &Context) {
     ctx.set_theme(ThemePreference::Dark);
@@ -206,6 +261,19 @@ impl Script {
     }
 }
 
+/// Prints every control in the order of the Tab key that a screen reader
+/// could not name.
+pub fn check_names(output: &egui::PlatformOutput) {
+    let Some(tree) = &output.accesskit_update else { return };
+    for (_, node) in &tree.nodes {
+        let usable = node.supports_action(Known::Focus) && node.role() != egui::accesskit::Role::ScrollBar;
+        let text = |text: Option<&str>| text.is_some_and(|t| !t.trim().is_empty());
+        if usable && !text(node.label()) && node.labelled_by().is_empty() {
+            println!("nameless {:?} {:?} {:?}", node.role(), node.bounds(), node.value());
+        }
+    }
+}
+
 /// Moves the script forward; called once per frame.
 pub fn step(app: &mut App, ctx: &Context) {
     let Some(mut script) = app.script.take() else { return };
@@ -216,6 +284,8 @@ pub fn step(app: &mut App, ctx: &Context) {
             return;
         };
         if script.frames == 0 {
+            ctx.enable_accesskit();
+            println!("view {name}");
             setup(app, ctx);
         }
         // The first frame sends commands, so the count starts again until they end.

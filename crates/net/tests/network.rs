@@ -8,7 +8,7 @@ use common::relay::{Kind, Relay};
 use common::*;
 use libunftp::options::ActivePassiveMode;
 use plikret_core::Error;
-use plikret_core::connection::{self, FtpMode, FtpProxy, FtpProxyKind, Proxy, ProxyKind};
+use plikret_core::connection::{self, FtpMode, FtpProxy, FtpProxyKind, Proxy, ProxyKind, Reach};
 use plikret_core::model::{Protocol, TransferState, Verification};
 use plikret_net::Backend;
 use plikret_net::hub::Access;
@@ -166,6 +166,41 @@ async fn active_mode_transfers_both_ways() {
             assert_eq!(get(&backend, "/plik", 500_000).await.unwrap(), data[500_000..]);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn active_mode_uses_the_chosen_address_and_ports() {
+    let server = FtpServer::plain(ActivePassiveMode::ActiveOnly).await;
+    let mut profile = server.plain_profile();
+    profile.ftp_mode = FtpMode::Active;
+    let data = content(700_001);
+    // Two neighbouring ports, of which the first one is taken. They come from
+    // outside the range that systems give to other programs on demand.
+    let start = 20_000 + (std::process::id() % 5_000) as u16;
+    let (taken, first) = (start..32_000)
+        .step_by(2)
+        .find_map(|port| {
+            let one = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+            std::net::TcpListener::bind(("127.0.0.1", port + 1)).ok()?;
+            Some((one, port))
+        })
+        .unwrap();
+    let connect = async |ports: String| {
+        let mut context = context(Arc::new(Trust::default()));
+        context.network.reach = Reach::parse("127.0.0.1", &ports).unwrap();
+        plikret_net::ftp::Ftp::connect(&profile, &password("tajne"), &context).await.unwrap()
+    };
+    let backend = connect(format!("{first}-{}", first + 1)).await;
+    put(&backend, "/zażółć", &data, 0).await.unwrap();
+    assert_eq!(get(&backend, "/zażółć", 0).await.unwrap(), data);
+    assert_eq!(get(&backend, "/zażółć", 500_000).await.unwrap(), data[500_000..]);
+    assert_eq!(backend.list("/").await.unwrap().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["zażółć"]);
+
+    let blocked = connect(first.to_string()).await;
+    let error = blocked.list("/").await.unwrap_err();
+    assert!(error.to_string().contains(&first.to_string()), "{error}");
+    drop(taken);
+    assert!(connect(first.to_string()).await.list("/").await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]

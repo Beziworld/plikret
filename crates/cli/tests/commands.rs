@@ -187,6 +187,80 @@ fn transfers_respect_existing_files_and_protection() {
 }
 
 #[test]
+fn steps_and_the_description_of_a_project_are_kept() {
+    let (cli, server) = (Cli::new(), SshServer::start());
+    cli.add("test", &server, &["--env", "test"]);
+    cli.trust("test", &server);
+    cli.file("sklep/index.php", b"<?php // 2");
+    std::fs::create_dir(on_server(&server, "www")).unwrap();
+    let root = format!("{}/www", server.root());
+    cli.ok(&["projects", "add", "sklep", "sklep"]);
+    cli.ok(&["projects", "target", "sklep", "test", "test", &root]);
+    cli.ok(&["projects", "steps", "sklep", "test", "--before", "echo start", "--after", "echo failure; exit 7"]);
+    let shown = cli.ok(&["projects", "show", "sklep"]).out;
+    assert!(shown.contains("echo start") && shown.contains("exit 7"), "{shown}");
+
+    // The description can restore the project, but it does not name this computer.
+    cli.ok(&["projects", "save", "sklep"]);
+    let file = cli.dir.path().join("sklep/plikret.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("echo start") && !text.contains("sklep\\\\"), "{text}");
+    // Nobody can agree to a removal here, so the project returns under another name.
+    assert_eq!(cli.run(&["projects", "remove", "sklep"]).code, 5);
+    assert_eq!(cli.run(&["projects", "load", "sklep"]).code, 4);
+    let renamed = text.replace("\"name\": \"sklep\"", "\"name\": \"kopia\"");
+    assert_ne!(renamed, text);
+    std::fs::write(&file, renamed).unwrap();
+    cli.ok(&["projects", "load", "sklep"]);
+    assert!(cli.ok(&["projects", "show", "kopia"]).out.contains("echo start"));
+    std::fs::remove_file(file).unwrap();
+
+    // Files arrive, but the failed command is reported with its own code.
+    let plan = ["plan", "--project", "sklep", "--target", "test", "--out", "plan.json"];
+    assert!(cli.ok(&plan).out.contains("exit 7"));
+    assert_eq!(cli.run(&["apply", "--plan", "plan.json"]).code, 5);
+    let done = cli.run(&["apply", "--plan", "plan.json", "--replace"]);
+    assert_eq!(done.code, 9, "{} {}", done.out, done.err);
+    assert!(done.out.contains("failure"), "{}", done.out);
+    assert!(on_server(&server, "www/index.php").exists());
+}
+
+#[test]
+fn files_are_found_measured_and_renamed() {
+    let (cli, server) = (Cli::new(), SshServer::start());
+    cli.add("test", &server, &["--env", "test"]);
+    cli.trust("test", &server);
+    std::fs::create_dir_all(on_server(&server, "www/img")).unwrap();
+    std::fs::write(on_server(&server, "www/img/a.jpg"), [0; 3000]).unwrap();
+    std::fs::write(on_server(&server, "www/img/b.jpg"), [0; 10]).unwrap();
+    std::fs::write(on_server(&server, "www/index.php"), b"<?php").unwrap();
+
+    let found = cli.ok(&["--json", "find", "test:www", "--name", "*.jpg", "--min", "1K"]).json();
+    let found = found["found"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["path"], "img/a.jpg");
+    assert_eq!(cli.run(&["find", "test:www", "--min", "dużo"]).code, 2);
+
+    let sizes = cli.ok(&["--json", "size", "test:www/img", "test:www/index.php"]).json();
+    let sizes: Vec<_> = sizes["entries"].as_array().unwrap().iter().map(|e| e["size"].as_u64().unwrap()).collect();
+    // A server counts the space taken on its disk, which is never less than the content.
+    assert!((3010..100_000).contains(&sizes[0]) && (5..100_000).contains(&sizes[1]), "{sizes:?}");
+
+    let change = ["rename", "test:www/img", "--name", "*.jpg", "--prefix", "x-"];
+    cli.ok(&[&change[..], &["--dry-run"]].concat());
+    assert!(on_server(&server, "www/img/a.jpg").exists());
+    cli.ok(&change);
+    assert!(on_server(&server, "www/img/x-a.jpg").exists() && !on_server(&server, "www/img/a.jpg").exists());
+
+    // Nobody can answer on production here, so nothing changes.
+    cli.ok(&["sites", "edit", "test", "--env", "prod"]);
+    assert_eq!(cli.run(&["rename", "test:www/img", "--name", "*.jpg", "--suffix", "2"]).code, 5);
+    assert_eq!(cli.run(&["chmod", "test:www/img", "--files", "600"]).code, 5);
+    assert_eq!(cli.run(&["pack", "img.tar.gz", "test:www/img"]).code, 5);
+    assert!(on_server(&server, "www/img/x-a.jpg").exists());
+}
+
+#[test]
 fn project_plan_is_executed_reported_and_restored() {
     let (cli, server) = (Cli::new(), SshServer::start());
     cli.add("test", &server, &["--env", "test"]);
@@ -303,6 +377,16 @@ fn connection_settings_are_checked_and_shown() {
     assert_eq!((shown["proxy"]["kind"].as_str(), shown["proxy"]["port"].as_u64()), (Some("socks5"), Some(1080)));
     assert_eq!(shown["ftpProxy"]["commands"], "USER %u@%h\nPASS %p");
     assert_eq!((shown["ftpActive"].as_bool(), shown["transferType"].as_str()), (Some(true), Some("auto")));
+    cli.ok(&["config", "set", "--retries", "7", "--wait-minutes", "20", "--limit-kib", "900"]);
+    cli.ok(&["config", "set", "--hours", "22:00-6", "--hours-kib", "0", "--ftp-active-ports", "50000-50010"]);
+    let shown = cli.ok(&["--json", "config", "set", "--ftp-active-address", "203.0.113.7"]).json();
+    assert_eq!(shown["retry"], serde_json::json!({"attempts": 7, "delay": 2, "wait": 20}));
+    assert_eq!(shown["limitHours"], serde_json::json!({"enabled": true, "hours": "22:00-06:00", "kib": 0}));
+    assert_eq!((&shown["limitKib"], &shown["ftpActivePorts"]), (&900.into(), &"50000-50010".into()));
+    assert_eq!(shown["ftpActiveAddress"], "203.0.113.7");
+    for wrong in [["--hours", "25:00-6"], ["--ftp-active-ports", "80-90"], ["--retry-delay", "0"]] {
+        assert_eq!(cli.run(&["config", "set", wrong[0], wrong[1]]).code, 2, "{wrong:?}");
+    }
     cli.ok(&["config", "proxy", "none"]);
     assert_eq!(cli.ok(&["--json", "config"]).json()["proxy"]["kind"], "none");
 }
@@ -439,7 +523,101 @@ fn agent_works_only_within_granted_access() {
     assert_eq!(agent.call("list_directory", &json!({"site": "sklep"})), Err(5));
 }
 
+fn with_password(cli: &Cli, args: &[&str]) -> Outcome {
+    with_input(cli, args, "wspólne hasło")
+}
+
+fn with_input(cli: &Cli, args: &[&str], input: &str) -> Outcome {
+    let mut child = cli.command(args).stdin(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap().into()
+}
+
+#[test]
+fn second_computer_gets_servers_through_a_folder() {
+    let (a, b, cloud) = (Cli::new(), Cli::new(), temp());
+    let folder = cloud.path().to_str().unwrap();
+    a.ok(&["sites", "add", "sklep", "--host", "h.example"]);
+    for cli in [&a, &b] {
+        let on = with_password(cli, &["sync", "on", folder, "--stdin"]);
+        assert_eq!(on.code, 0, "{} {}", on.out, on.err);
+    }
+    assert_eq!(b.ok(&["--json", "sites", "show", "sklep"]).json()["host"], "h.example");
+
+    a.ok(&["sites", "edit", "sklep", "--host", "a.example"]);
+    b.ok(&["sites", "edit", "sklep", "--host", "b.example"]);
+    a.ok(&["sync", "run"]);
+    let waiting = b.run(&["--json", "sync", "run"]);
+    assert_eq!(waiting.code, 4, "{}", waiting.err);
+    let item = waiting.json()["conflicts"][0]["item"].as_str().unwrap().to_owned();
+    b.ok(&["sync", "choose", &item, "theirs"]);
+    assert_eq!(b.ok(&["--json", "sites", "show", "sklep"]).json()["host"], "a.example");
+    a.ok(&["sync", "run"]);
+    b.ok(&["sync", "off"]);
+    assert!(b.ok(&["sites"]).out.contains("sklep"));
+}
+
+#[test]
+fn copy_is_loaded_with_consent_and_its_password() {
+    let (a, b) = (Cli::new(), Cli::new());
+    a.ok(&["sites", "add", "sklep", "--host", "h.example"]);
+    let file = a.dir.path().join("kopia.plikret");
+    let file = file.to_str().unwrap();
+    assert_eq!(with_password(&a, &["backup", "save", file, "--stdin"]).code, 0);
+    assert_eq!(with_password(&a, &["backup", "save", file, "--stdin"]).code, 4);
+    assert_eq!(with_password(&b, &["backup", "load", file, "--stdin", "--dry-run"]).code, 0);
+    assert!(!b.ok(&["--json", "sites"]).out.contains("sklep"));
+    assert_eq!(with_password(&b, &["backup", "load", file, "--stdin"]).code, 0);
+    b.ok(&["sites", "edit", "sklep", "--host", "inny.example"]);
+    assert_eq!(with_password(&b, &["backup", "load", file, "--stdin"]).code, 5);
+    assert_eq!(with_password(&b, &["backup", "load", file, "--stdin", "--overwrite"]).code, 0);
+    assert_eq!(b.ok(&["--json", "sites", "show", "sklep"]).json()["host"], "h.example");
+    assert_eq!(b.ok(&["--json", "backup"]).json().as_array().unwrap().len(), 2);
+}
+
 fn database(cli: &Cli) -> PathBuf {
     let data = plikret_core::location::DataDir::open(cli.dir.path().join("data")).unwrap();
     data.database()
+}
+
+#[test]
+fn a_copy_of_a_site_is_made_checked_and_restored() {
+    let (cli, server) = (Cli::new(), SshServer::start());
+    cli.add("test", &server, &["--env", "test"]);
+    cli.trust("test", &server);
+    std::fs::create_dir(on_server(&server, "www")).unwrap();
+    std::fs::write(on_server(&server, "www/index.php"), b"<?php").unwrap();
+
+    let add = ["tasks", "add", "nocna", "--from", "test:www", "--archive", "kopie", "--at", "2:30", "--days", "1-5"];
+    // A password that is too short is refused before anything is saved.
+    let with = |args: &[&str], input: &str| with_input(&cli, &[args, &["--stdin"]].concat(), input);
+    assert_eq!(with(&add, "krótkie\n").code, 2);
+    assert_eq!(cli.ok(&["--json", "tasks"]).json(), serde_json::json!([]));
+    let added = with(&add, "długie hasło kopii\n");
+    assert_eq!(added.code, 0, "{}", added.err);
+    let list = cli.ok(&["--json", "tasks"]).json();
+    assert_eq!((list[0]["when"]["at"].as_u64(), list[0]["when"]["days"].as_u64()), (Some(150), Some(31)));
+    assert!(list[0]["next"].is_string() && !list.to_string().contains("długie"));
+
+    // A new task is not due yet, but it can be started by hand.
+    assert_eq!(cli.ok(&["--json", "tasks", "run", "--due"]).json(), serde_json::json!([]));
+    cli.ok(&["tasks", "run", "nocna"]);
+    let versions = cli.ok(&["--json", "copies", "list", "nocna"]).json();
+    assert_eq!(versions[0]["files"], 1);
+    cli.ok(&["copies", "check", "nocna"]);
+
+    // The directory and the password are enough without the task.
+    let restored = with(&["copies", "restore", "kopie", "nowy"], "długie hasło kopii\n");
+    assert_eq!(restored.code, 0, "{}", restored.err);
+    assert_eq!(std::fs::read(cli.dir.path().join("nowy/files/index.php")).unwrap(), b"<?php");
+    assert_eq!(with(&["copies", "restore", "kopie", "nowy"], "długie hasło kopii\n").code, 4);
+    assert_eq!(with(&["copies", "list", "kopie"], "inne długie hasło\n").code, 3);
+
+    cli.ok(&["tasks", "edit", "nocna", "--enabled", "false", "--keep", "3", "--max-size", "2G"]);
+    let list = cli.ok(&["--json", "tasks"]).json();
+    assert!(list[0]["next"].is_null());
+    assert_eq!((&list[0]["what"]["keep"], &list[0]["what"]["limit"]), (&3.into(), &(2_u64 << 30).into()));
+    assert_eq!(cli.run(&["tasks", "remove", "nocna"]).code, 5);
+    cli.ok(&["config", "set", "--backup-days", "30"]);
+    assert_eq!(cli.ok(&["--json", "tasks", "clean"]).json()["removed"], 0);
 }

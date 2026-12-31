@@ -6,9 +6,11 @@ use std::path::PathBuf;
 
 use common::*;
 use plikret_core::Error;
+use plikret_core::git::Changes;
 use plikret_core::model::{Deployment, Environment, Location, Profile, Project, Target, TransferState};
-use plikret_core::plan::{ActionKind, Mode, Options, Plan};
+use plikret_core::plan::{ActionKind, Mode, Options, Plan, Revision};
 use plikret_core::rules::{Rule, RuleSet};
+use plikret_core::steps::{Check, Releases, Stage, Steps};
 use plikret_net::deploy::{self, Pair, Run};
 use plikret_net::{Backend, local, ops};
 use tokio_util::sync::CancellationToken;
@@ -36,6 +38,8 @@ impl Site {
             target: remote(&profile, &format!("{}/www", server.root())),
             rules: RuleSet::default(),
             only: None,
+            range: None,
+            steps: Default::default(),
         };
         Self { lab, server, profile, pair }
     }
@@ -198,9 +202,10 @@ async fn project_rules_protect_the_server() {
         targets: Default::default(),
     };
     let rules = RuleSet { protect: vec![Rule::new(".env*", "sekrety")], exclude: Vec::new() };
-    project
-        .targets
-        .insert("test".into(), Target { profile: site.profile.id, root: site.pair.target.path.clone(), rules });
+    project.targets.insert(
+        "test".into(),
+        Target { profile: site.profile.id, root: site.pair.target.path.clone(), rules, steps: Default::default() },
+    );
     site.lab.hub.store.save_project(&project).unwrap();
     // A copy made outside the project obeys the same rules.
     let (source, target) = (site.pair.source.clone(), site.pair.target.clone());
@@ -319,7 +324,10 @@ async fn single_operations_are_reversible_and_respect_protection() {
         targets: std::collections::BTreeMap::new(),
     };
     let rules = RuleSet { protect: vec![Rule::new(".env", "")], exclude: Vec::new() };
-    project.targets.insert("t".into(), Target { profile: site.profile.id, root: www.path.clone(), rules });
+    project.targets.insert(
+        "t".into(),
+        Target { profile: site.profile.id, root: www.path.clone(), rules, steps: Default::default() },
+    );
     hub.store.save_project(&project).unwrap();
 
     ops::make_dir(hub, &www, "new").await.unwrap();
@@ -364,4 +372,236 @@ async fn a_mirror_can_also_change_this_computer() {
     assert!(!site.here("kat/stary.txt").exists());
     assert_eq!(site.apply(&site.restore(done.id, false).await).await.unwrap().code, 0);
     assert_eq!(read(site.here("kat/stary.txt")), "stary");
+}
+
+/// Site answering with the given status and text.
+async fn page(status: u16, text: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/up", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
+            let _ = stream.write_all((head + text).as_bytes()).await;
+        }
+    });
+    address
+}
+
+/// Saves a project with steps and returns its pair of directories.
+fn project_with(site: &Site, steps: Steps) -> (Project, Pair) {
+    let mut project = Project {
+        id: Uuid::new_v4(),
+        name: "sklep".into(),
+        local_root: site.pair.source.path.clone(),
+        template: None,
+        targets: Default::default(),
+    };
+    let rules = RuleSet::default();
+    let target = Target { profile: site.profile.id, root: site.pair.target.path.clone(), rules, steps };
+    project.targets.insert("prod".into(), target);
+    site.lab.hub.store.save_project(&project).unwrap();
+    let pair = Pair::of_project(&project, "prod", &site.profile).unwrap();
+    (project, pair)
+}
+
+fn stages(done: &Deployment) -> Vec<(Stage, bool)> {
+    done.steps.iter().map(|s| (s.stage, s.error.is_none())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleaning_leaves_the_copies_of_the_last_deployment() {
+    let site = Site::new().await;
+    site.write(site.there("a.txt"), "0");
+    let mut jobs = Vec::new();
+    for text in ["11", "222"] {
+        site.write(site.here("a.txt"), text);
+        let mut plan = site.plan(Mode::Update).await;
+        plan = plan.with_decisions(&[("a.txt".to_owned(), ActionKind::Replace)].into());
+        let id = site.approve(&plan);
+        jobs.push(site.execute(id, &CancellationToken::new()).await.unwrap().id);
+    }
+    let store = &site.lab.hub.store;
+    assert_eq!(deploy::clean(store, &site.backups(), chrono::DateTime::UNIX_EPOCH).unwrap(), (0, 0));
+    let later = chrono::Utc::now() + chrono::Duration::days(1);
+    assert_eq!(deploy::clean(store, &site.backups(), later).unwrap(), (1, 1));
+    assert!(!site.backups().join(jobs[0].to_string()).exists());
+    assert!(store.backups_of(jobs[0]).unwrap().is_empty() && store.backups_of(jobs[1]).unwrap().len() == 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_and_the_check_surround_a_deployment() {
+    let mut site = Site::new().await;
+    site.write(site.here("a.php"), "nowa");
+    site.write(site.there("a.php"), "stara");
+    let steps = Steps {
+        before: vec!["cat a.php # before".into()],
+        after: vec!["cat a.php; echo; echo problem >&2".into()],
+        check: Some(Check { url: page(200, "Sklep działa").await, status: None, contains: "działa".into() }),
+        releases: None,
+    };
+    let (mut project, pair) = project_with(&site, steps.clone());
+    site.pair = pair;
+    let plan = site.plan(Mode::Update).await;
+    assert!(deploy::needs_consent(&plan, Some(&site.profile)));
+    let done = site.apply(&plan).await.unwrap();
+    assert_eq!((done.code, done.error.clone()), (0, None), "{:?}", done.steps);
+    let output: Vec<_> = done.steps.iter().map(|s| (s.stage, s.output.trim())).collect();
+    assert_eq!(output, [(Stage::Before, "stara"), (Stage::After, "nowa\nproblem"), (Stage::Check, "HTTP 200")]);
+    assert_eq!(site.lab.hub.store.deployment(done.id).unwrap(), done);
+
+    // A failing command stops the work before anything is changed.
+    site.write(site.here("a.php"), "jeszcze nowsza");
+    project.targets.get_mut("prod").unwrap().steps.before = vec!["echo ups; exit 3".into()];
+    let old = site.plan(Mode::Update).await;
+    site.lab.hub.store.save_project(&project).unwrap();
+    assert!(matches!(site.apply(&old).await, Err(Error::Conflict(_))), "the consent covers other commands");
+    site.pair = Pair::of_project(&project, "prod", &site.profile).unwrap();
+    let done = site.apply(&site.plan(Mode::Update).await).await.unwrap();
+    assert_eq!((done.code, done.items.len(), stages(&done)), (9, 0, vec![(Stage::Before, false)]));
+    assert_eq!(done.steps[0].output, "ups\n");
+    assert_eq!(read(site.there("a.php")), "nowa");
+
+    // A wrong answer of the site is reported, although the files are in place.
+    let check = Check { url: page(500, "").await, ..Check::default() };
+    project.targets.get_mut("prod").unwrap().steps = Steps { check: Some(check), ..Steps::default() };
+    site.lab.hub.store.save_project(&project).unwrap();
+    site.pair = Pair::of_project(&project, "prod", &site.profile).unwrap();
+    let done = site.apply(&site.plan(Mode::Update).await).await.unwrap();
+    assert_eq!((done.code, stages(&done)), (9, vec![(Stage::Check, false)]));
+    assert_eq!(read(site.there("a.php")), "jeszcze nowsza");
+    let back = site.apply(&site.restore(done.id, false).await).await.unwrap();
+    assert_eq!((back.code, read(site.there("a.php"))), (0, "nowa".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn releases_switch_at_once_and_can_return() {
+    let mut site = Site::new().await;
+    site.write(site.here("index.php"), "1");
+    site.write(site.here("lib/stay.php"), "zostaje");
+    site.write(site.here("config/local.php"), "lokalny");
+    let releases = Releases { keep: 2, shared: vec!["config/local.php".into(), "storage".into()], live: vec![] };
+    let steps = Steps { after: vec!["test -L storage".into()], releases: Some(releases), ..Steps::default() };
+    let (project, pair) = project_with(&site, steps);
+    site.pair = pair;
+    let kept = site.there("releases");
+    let release = |id: &str, name: &str| kept.join(id).join(name);
+
+    let done = site.apply(&site.plan(Mode::Update).await).await.unwrap();
+    assert_eq!(done.code, 2, "the common paths do not exist yet: {done:?}");
+    assert!(std::fs::read_dir(site.there("releases")).is_err());
+    site.write(site.there("shared/config/local.php"), "serwerowy");
+    site.write(site.there("shared/storage/f.txt"), "plik");
+
+    let mut ids = Vec::new();
+    let mut last = None;
+    for text in ["1", "druga", "trzecia wersja"] {
+        site.write(site.here("index.php"), text);
+        // Releases are named after the time in seconds.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let plan = site.plan(Mode::Update).await;
+        let expected = if ids.is_empty() { 2 } else { 1 };
+        assert_eq!(plan.summary().writes, expected, "{:?}", kinds(&plan));
+        let done = site.apply(&plan).await.unwrap();
+        assert_eq!(done.code, 0, "{done:?}");
+        let id = done.release.clone().unwrap().id;
+        assert_eq!(
+            (read(release(&id, "index.php")), read(release(&id, "lib/stay.php"))),
+            (text.into(), "zostaje".into())
+        );
+        ids.push(id);
+        last = Some(done);
+    }
+    let (hub, profile, root) = (site.lab.hub.clone(), site.profile.id, site.pair.target.path.clone());
+    let serving =
+        async || plikret_net::steps::current(&hub, profile, &root, &CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(serving().await, ids[2]);
+    assert!(!release(&ids[0], "index.php").exists(), "only two releases are kept");
+    assert_eq!(read(site.there("shared/config/local.php")), "serwerowy");
+
+    // A failure before the change leaves the site as it was.
+    let mut broken = project.clone();
+    broken.targets.get_mut("prod").unwrap().steps.after = vec!["false".into()];
+    site.lab.hub.store.save_project(&broken).unwrap();
+    site.write(site.here("index.php"), "zepsuta");
+    let pair = Pair::of_project(&broken, "prod", &site.profile).unwrap();
+    site.pair = pair;
+    let done = site.apply(&site.plan(Mode::Update).await).await.unwrap();
+    assert_eq!((done.code, serving().await), (9, ids[2].clone()));
+    assert!(!release(&done.release.unwrap().id, "index.php").exists());
+    site.lab.hub.store.save_project(&project).unwrap();
+    site.pair = Pair::of_project(&project, "prod", &site.profile).unwrap();
+
+    let plan = site.restore(last.unwrap().id, false).await;
+    assert!(deploy::needs_consent(&plan, Some(&site.profile)) && plan.changes_something());
+    assert_eq!(site.apply(&plan).await.unwrap().code, 0);
+    assert_eq!(serving().await, ids[1]);
+    let forward = deploy::prepare_return(&site.lab.hub, &project, "prod", Some(&ids[2])).await.unwrap();
+    assert_eq!(site.apply(&forward).await.unwrap().code, 0);
+    assert_eq!(serving().await, ids[2]);
+    // The state left by the return is compared from the beginning.
+    let plan = site.plan(Mode::Update).await;
+    assert_eq!((plan.summary().writes, plan.summary().conflicts), (1, 0), "{:?}", kinds(&plan));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_in_use_is_never_removed_and_an_unfinished_one_never_serves() {
+    let mut site = Site::new().await;
+    site.write(site.here("index.php"), "1");
+    let releases = Releases { keep: 3, shared: vec![], live: vec![] };
+    let steps = Steps { releases: Some(releases), ..Steps::default() };
+    let (project, pair) = project_with(&site, steps);
+    site.pair = pair;
+    let kept = site.there("releases");
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(1100));
+
+    // Two plans prepared in the same second have the same release.
+    let first = site.plan(Mode::Update).await;
+    let mut second = site.plan(Mode::Update).await;
+    second.release.clone_from(&first.release);
+    second.target.clone_from(&first.target);
+    second.policy.clone_from(&first.policy);
+    assert_eq!(site.apply(&first).await.unwrap().code, 0);
+    let id = first.release.clone().unwrap().id;
+    assert_ne!(site.apply(&second).await.unwrap().code, 0);
+    assert_eq!(read(kept.join(&id).join("index.php")), "1", "the release that serves the site stays");
+    assert!(!kept.join(format!(".new-{id}")).exists());
+
+    // Remains of an interrupted deployment.
+    pause().await;
+    let broken = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    site.write(kept.join(&broken).join("index.php"), "polowa");
+    site.write(kept.join(format!(".new-{broken}")), "inne-wdrozenie");
+    pause().await;
+    let (hub, profile, root) = (site.lab.hub.clone(), site.profile.id, site.pair.target.path.clone());
+    assert_eq!(plikret_net::steps::releases(&hub, profile, &root).await.unwrap(), std::slice::from_ref(&id));
+    assert!(deploy::prepare_return(&hub, &project, "prod", Some(&broken)).await.is_err());
+    site.write(site.here("index.php"), "druga");
+    let done = site.apply(&site.plan(Mode::Update).await).await.unwrap();
+    assert_eq!(done.code, 0, "{done:?}");
+    assert!(!kept.join(&broken).exists() && !kept.join(format!(".new-{broken}")).exists());
+    let back = deploy::prepare_return(&hub, &project, "prod", None).await.unwrap();
+    assert_eq!(back.release.unwrap().id, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_files_of_a_commit_range_are_compared() {
+    let mut site = Site::new().await;
+    site.write(site.here("a.php"), "nowa");
+    site.write(site.here("inny.php"), "poza zakresem");
+    site.write(site.there("usuniety.php"), "stary");
+    site.write(site.there("inny.php"), "stary");
+    let paths = ["a.php", "usuniety.php"].map(String::from).into();
+    site.pair.range = Some(Changes { commit: "abc".into(), paths });
+    let plan = site.plan(Mode::Update).await;
+    assert_eq!(kinds(&plan), [("a.php", ActionKind::Create), ("usuniety.php", ActionKind::Skip)]);
+    assert_eq!(plan.revision, Some(Revision::Commit("abc".into())));
+
+    let options = Options { max_deletes: 1, ..Options::new(Mode::Mirror) };
+    let plan =
+        deploy::prepare(&site.lab.hub, &site.pair, options, &CancellationToken::new(), &|_| {}).await.unwrap().plan;
+    assert_eq!(site.apply(&plan).await.unwrap().code, 0);
+    assert!(!site.there("usuniety.php").exists());
+    assert_eq!(read(site.there("inny.php")), "stary");
 }

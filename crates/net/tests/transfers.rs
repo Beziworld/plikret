@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use plikret_core::Error;
-use plikret_core::model::{Overwrite, Protocol, Transfer, TransferState, Verification};
+use plikret_core::model::{Location, Overwrite, Protocol, Transfer, TransferState, Verification};
 use plikret_core::store::Store;
+use plikret_core::{Error, path as paths};
 use plikret_net::backend::Nobody;
 use plikret_net::hub::{Access, Hub};
 use plikret_net::queue::Queue;
-use plikret_net::{Backend, scan};
+use plikret_net::{Backend, local, scan};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -229,4 +229,153 @@ async fn many_small_files_and_their_inventory() {
     assert!(all.is_complete());
     assert_eq!(all.entries.len(), 400 + 10 + 30);
     assert_eq!(lab.hub.store.events("", 1000).unwrap().len(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_upload_to_s3_continues_after_confirmed_parts() {
+    let (server, lab) = (HttpServer::s3().await, Lab::new());
+    let mut profile = server.profile(Protocol::S3);
+    profile.limit_kib = 24_000;
+    lab.add(&profile, Some("tajne")).await;
+    let data = content(60_000_000);
+    let source = lab.file("film", &data);
+    let t = Transfer::new(Uuid::new_v4(), source.clone(), remote(&profile, "/film"), 0);
+    let (job, id) = (t.job, t.id);
+    lab.queue.add(vec![t]).unwrap();
+    let now = || lab.queue.snapshot().into_iter().find(|t| t.id == id).unwrap();
+    // Sent bytes are not yet confirmed ones, so the storage is asked about its parts.
+    let s3 = lab.hub.open(Some(profile.id), Access::Read).await.unwrap();
+    loop {
+        // A crash must not lose the identifier of the upload.
+        let upload = lab.hub.store.transfers("test").unwrap()[0].upload.clone();
+        if let Some(upload) = upload
+            && !s3.parts("/film", &upload, 60_000_000).await.unwrap().is_empty()
+        {
+            break;
+        }
+        assert_ne!(now().state, TransferState::Done, "the upload ended before it was paused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(s3);
+    lab.queue.pause(&[id]).unwrap();
+    let t = lab.queue.wait(job).await.pop().unwrap();
+    assert_eq!(t.state, TransferState::Paused);
+    let upload = t.upload.unwrap();
+    let s3 = lab.hub.open(Some(profile.id), Access::Read).await.unwrap();
+    let kept: u64 = s3.parts("/film", &upload, 60_000_000).await.unwrap().iter().map(|p| p.length).sum();
+    assert!(kept >= 8 * 1024 * 1024, "{kept}");
+    drop(s3);
+
+    lab.queue.resume(&[id]).unwrap();
+    while now().state == TransferState::Queued || (now().state == TransferState::Running && now().offset == 0) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(now().offset >= kept, "the file is not sent from the beginning");
+    let t = lab.queue.wait(job).await.pop().unwrap();
+    assert_eq!((t.state, t.verification), (TransferState::Done, Verification::Checksum), "{:?}", t.error);
+    let s3 = lab.hub.open(Some(profile.id), Access::Read).await.unwrap();
+    assert!(get(&s3, "/film", 0).await.unwrap() == data);
+    // Storages answer differently about an upload that already ended.
+    let left = s3.parts("/film", &upload, 60_000_000).await;
+    assert!(matches!(&left, Err(Error::NotFound(_))) || left.is_ok_and(|p| p.is_empty()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_of_a_changed_file_are_not_mixed() {
+    let (server, lab) = (HttpServer::s3().await, Lab::new());
+    let profile = server.profile(Protocol::S3);
+    lab.add(&profile, Some("tajne")).await;
+    let (old, new) = (content(20_000_000), vec![7; 20_000_000]);
+    let s3 = lab.hub.open(Some(profile.id), Access::Write).await.unwrap();
+    let upload = s3.begin_parts("/plik", 20_000_000).await.unwrap().unwrap();
+    let mut sink = s3.write_parts("/plik", &upload, Vec::new(), 20_000_000).await.unwrap();
+    sink.write(old).await.unwrap();
+    while s3.parts("/plik", &upload, 20_000_000).await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop((sink, s3));
+
+    let source = lab.file("plik", &new);
+    let state = lab.hub.open(None, Access::Read).await.unwrap().stat(&source.path).await.unwrap().unwrap().signature();
+    let t = lab
+        .run(source, remote(&profile, "/plik"), |t| {
+            (t.source_state, t.upload, t.attempts) = (Some(state), Some(upload), 1);
+        })
+        .await;
+    assert_eq!(t.state, TransferState::Done, "{:?}", t.error);
+    let s3 = lab.hub.open(Some(profile.id), Access::Read).await.unwrap();
+    assert!(get(&s3, "/plik", 0).await.unwrap() == new);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_transfers_change_their_order() {
+    let (server, lab) = (SshServer::start(), Lab::new());
+    let mut profile = server.profile();
+    profile.limit_kib = 200;
+    lab.add(&profile, None).await;
+    lab.queue.set_parallel(1);
+    let job = Uuid::new_v4();
+    let new = |name: &str, size| {
+        let source = lab.file(name, &content(size));
+        Transfer::new(job, source, remote(&profile, &format!("{}/{name}", server.root())), size as u64)
+    };
+    let list = vec![new("zajęty", 5_000_000), new("a", 1), new("b", 1), new("c", 1), new("d", 1)];
+    let id: Vec<_> = list.iter().map(|t| t.id).collect();
+    lab.queue.add(list).unwrap();
+    while lab.queue.totals().running == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let order = |mut list: Vec<Transfer>| {
+        list.retain(|t| t.state == TransferState::Queued);
+        list.sort_by_key(|t| std::cmp::Reverse(t.priority));
+        list.iter().map(|t| paths::file_name(&t.target.path).to_owned()).collect::<String>()
+    };
+    let now = || order(lab.queue.snapshot());
+    assert_eq!(now(), "abcd");
+    lab.queue.move_before(&[id[4]], Some(id[2])).unwrap();
+    assert_eq!(now(), "adbc");
+    lab.queue.move_before(&[id[1], id[2]], None).unwrap();
+    assert_eq!(now(), "dcab");
+    lab.queue.move_before(&[id[2]], Some(id[4])).unwrap();
+    assert_eq!(now(), "bdca");
+    // The order survives closing the program.
+    assert_eq!(order(lab.hub.store.transfers("test").unwrap()), "bdca");
+    lab.queue.cancel(&id).unwrap();
+    lab.queue.wait(job).await;
+}
+
+/// Prints the speed of this computer; it says nothing about a real network.
+///
+/// `cargo test --release -p plikret-net --test transfers speed -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, not a check"]
+async fn speed() {
+    const LARGE: usize = 256 << 20;
+    const SMALL: usize = 1_000;
+    let (server, lab) = (SshServer::start(), Lab::new());
+    let profile = server.profile();
+    lab.add(&profile, None).await;
+    let there = |name: &str| remote(&profile, &format!("{}/{name}", server.root()));
+    let here = |name: &str| Location { profile: None, path: local::from_native(&lab.dir.path().join(name)) };
+    let report = |what: &str, start: std::time::Instant| {
+        let seconds = start.elapsed().as_secs_f64();
+        println!("{what}: {seconds:.2} s");
+        seconds
+    };
+    let large = lab.file("large", &content(LARGE));
+    let mebibytes = (LARGE >> 20) as f64;
+
+    let start = std::time::Instant::now();
+    assert_eq!(lab.run(large, there("large"), |_| {}).await.state, TransferState::Done);
+    println!("{:.0} MiB/s", mebibytes / report("upload of 256 MiB", start));
+    let start = std::time::Instant::now();
+    assert_eq!(lab.run(there("large"), here("back"), |_| {}).await.state, TransferState::Done);
+    println!("{:.0} MiB/s", mebibytes / report("download of 256 MiB", start));
+
+    let (job, small) = (Uuid::new_v4(), lab.file("small", &content(2_000)));
+    let start = std::time::Instant::now();
+    let list = (0..SMALL).map(|i| Transfer::new(job, small.clone(), there(&format!("many/{i}")), 0));
+    lab.queue.add(list.collect()).unwrap();
+    assert!(lab.queue.wait(job).await.iter().all(|t| t.state == TransferState::Done));
+    println!("{:.0} files/s", SMALL as f64 / report("upload of 1000 small files", start));
 }

@@ -38,9 +38,12 @@ Przed wysłaniem, wdrożeniem lub usunięciem Plikret porównuje obie strony. Gd
 | **Protokoły** | SFTP, FTPS jawny i niejawny, FTP, WebDAV, S3 i zgodne magazyny |
 | **Logowanie** | hasło, klucz SSH, agent SSH, kod jednorazowy, przejście przez serwer pośredniczący |
 | **Praca z wieloma serwerami** | karta dla każdego połączenia, kopiowanie między serwerami bez zapisu na dysku |
-| **Transfery** | kilka plików naraz, wznawianie, limit prędkości, kontrola rozmiaru lub sumy SHA-256 |
+| **Transfery** | kilka plików naraz, czekanie na sieć, wznawianie, limit prędkości, kontrola rozmiaru lub sumy SHA-256 |
 | **Synchronizacja** | porównanie paneli, aktualizacja, lustro, tryb dwustronny z wykrywaniem konfliktów |
-| **Projekty** | cele TEST i PROD z regułami ochrony, szablony dla Laravela, WordPressa i PrestaShop |
+| **Projekty** | cele TEST i PROD z regułami ochrony, polecenia SSH, wydania, szablony dla Laravela, Symfony, Next.js, WordPressa i PrestaShop |
+| **Pliki serwera** | szukanie, uprawnienia całego drzewa, archiwa, podgląd, zmiana wielu nazw, tunele SSH |
+| **Drugi komputer** | zaszyfrowana kopia i synchronizacja menedżera serwerów przez folder Dysku Google, OneDrive lub Dropbox |
+| **Kopie stron** | zadania o ustalonej porze, zaszyfrowane wersje, zrzut bazy MySQL i PostgreSQL |
 | **Edycja** | plik z serwera otwarty w Twoim edytorze, zmiany odsyłane po zapisaniu |
 | **Sieć** | proxy HTTP, SOCKS 4, SOCKS 5 i FTP, tryb aktywny i pasywny, transfer ASCII i binarny |
 | **Przenoszenie profili** | import i eksport: FileZilla, WinSCP, OpenSSH, Cyberduck |
@@ -94,9 +97,11 @@ Plikret rysuje okno bez silnika przeglądarki i bez OpenGL.
 
 Pomiar z jednego komputera z Windows 11. Z otwartymi połączeniami i dużymi katalogami oba programy zużywają więcej, a tych stanów jeszcze nie porównaliśmy.
 
+Wersja 0.2.0 z otwartym połączeniem, po przejściu przez wszystkie widoki, zajęła najwyżej 75 MiB zestawu roboczego. Na lokalny serwer SFTP wysyłała 64 MiB/s i pobierała 40 MiB/s, a 1000 małych plików wysłała w 6 sekund. To pojedyncze pomiary z tego samego komputera, bez wpływu prawdziwej sieci.
+
 ## Stan projektu
 
-Wersja 0.1. Testy automatyczne działają na lokalnych serwerach SFTP, FTP, FTPS, WebDAV i S3. Zgodność z konkretnymi hostingami dopiero sprawdzamy. Jeśli coś nie działa z Twoim serwerem, [zgłoś to](https://github.com/Beziworld/plikret/issues), podając protokół i nazwę programu serwera, bez adresów i haseł.
+Wersja 0.2. Testy automatyczne działają na lokalnych serwerach SFTP, FTP, FTPS, WebDAV i S3. Na żywych kontach nie sprawdziliśmy jeszcze żadnego [hostingu](docs/pl/hosting.md). Jeśli coś nie działa z Twoim serwerem, [zgłoś to](https://github.com/Beziworld/plikret/issues), podając protokół i nazwę programu serwera, bez adresów i haseł.
 
 Chcesz zbudować program albo coś w nim zmienić? Zacznij od [CONTRIBUTING.md](CONTRIBUTING.md).
 

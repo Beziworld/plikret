@@ -16,7 +16,6 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
@@ -31,7 +30,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::http::describe;
+use crate::http::{self, describe};
 use crate::proxy::Network;
 
 /// Page with all releases, shown to the user.
@@ -127,15 +126,6 @@ impl Channel {
     }
 
     fn client(&self) -> Result<reqwest::Client> {
-        let failed = |e: rustls::Error| Error::Connection(format!("TLS: {e}").into());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier = rustls_platform_verifier::Verifier::new(provider.clone()).map_err(failed)?;
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(failed)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
         // Releases are served from another host of the same service.
         let follow = redirect::Policy::custom(|attempt| {
             let host = attempt.url().host_str().unwrap_or_default();
@@ -146,13 +136,7 @@ impl Channel {
                 attempt.stop()
             }
         });
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
-            .redirect(follow)
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(60))
-            .user_agent("Plikret");
-        self.network.apply(client)?.build().map_err(|e| describe(&e))
+        http::public(&self.network, follow)
     }
 
     async fn get(&self, name: &str) -> Result<reqwest::Response> {
@@ -165,7 +149,7 @@ impl Channel {
         match response.status() {
             StatusCode::OK => Ok(response),
             StatusCode::NOT_FOUND => Err(Error::NotFound(msg!("update.no_release"))),
-            other => Err(crate::http::status(other, name)),
+            other => Err(http::status(other, name)),
         }
     }
 
@@ -486,8 +470,8 @@ fn unpack(bytes: &[u8], target: &Path) -> Result<Vec<String>> {
 mod tests {
     use std::collections::HashMap;
     use std::net::TcpListener;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};

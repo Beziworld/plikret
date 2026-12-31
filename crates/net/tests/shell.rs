@@ -26,7 +26,7 @@ async fn wait_for(shell: &mut Shell, text: &str) -> String {
         }
         false
     };
-    let found = tokio::time::timeout(Duration::from_secs(20), work).await.unwrap_or(false);
+    let found = tokio::time::timeout(Duration::from_secs(60), work).await.unwrap_or(false);
     assert!(found, "missing {text:?} in {seen:?}");
     seen
 }

@@ -38,9 +38,12 @@ Plikret compares both sides before it uploads, deploys or deletes. When somethin
 | **Protocols** | SFTP, explicit and implicit FTPS, FTP, WebDAV, S3 and compatible storage |
 | **Sign-in** | password, SSH key, SSH agent, one-time code, SSH jump host |
 | **Several servers** | a tab for each connection, copying between servers without saving to disk |
-| **Transfers** | several files at once, resuming, a speed limit, size or SHA-256 verification |
+| **Transfers** | several files at once, waiting for the network, resuming, a speed limit, size or SHA-256 verification |
 | **Synchronisation** | panel comparison, update, mirror, two-way mode with conflict detection |
-| **Projects** | TEST and PROD targets with protection rules, templates for Laravel, WordPress and PrestaShop |
+| **Projects** | TEST and PROD targets with protection rules, SSH commands, releases, templates for Laravel, Symfony, Next.js, WordPress and PrestaShop |
+| **Server files** | search, permissions of a whole tree, archives, preview, renaming many files, SSH tunnels |
+| **Second computer** | encrypted backup and sync of the site manager through a Google Drive, OneDrive or Dropbox folder |
+| **Site copies** | tasks at a chosen time, encrypted versions, MySQL and PostgreSQL dumps |
 | **Editing** | a server file opened in your own editor, changes sent back after you save |
 | **Network** | HTTP, SOCKS 4, SOCKS 5 and FTP proxies, active and passive mode, ASCII and binary transfers |
 | **Moving profiles** | import and export: FileZilla, WinSCP, OpenSSH, Cyberduck |
@@ -96,9 +99,11 @@ Plikret draws its window without a browser engine or OpenGL.
 
 Measured on one Windows 11 computer. Both programs use more with open connections and large folders, and we have not compared those states yet.
 
+Version 0.2.0 with an open connection, after going through every view, used at most 75 MiB of working set. It uploaded to a local SFTP server at 64 MiB/s, downloaded at 40 MiB/s and sent 1000 small files in 6 seconds. These are single measurements from the same computer, without the effect of a real network.
+
 ## Project status
 
-Version 0.1. Automated tests run against local SFTP, FTP, FTPS, WebDAV and S3 servers. We are still checking particular hosting providers. If something does not work with your server, [report it](https://github.com/Beziworld/plikret/issues) with the protocol and the server software, without addresses or passwords.
+Version 0.2. Automated tests run against local SFTP, FTP, FTPS, WebDAV and S3 servers. We have not tested any [hosting provider](docs/en/hosting.md) on a live account yet. If something does not work with your server, [report it](https://github.com/Beziworld/plikret/issues) with the protocol and the server software, without addresses or passwords.
 
 To build the program or change it, start with [CONTRIBUTING.md](CONTRIBUTING.md).
 

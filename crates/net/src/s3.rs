@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
-use crate::backend::{Backend, Capabilities, Context, Credentials, Sink, Source};
+use crate::backend::{Backend, Capabilities, Context, Credentials, Part, Sink, Source};
 use crate::http::{self, Download, Http, encode, encode_path};
 
 const PART: u64 = 8 * 1024 * 1024;
@@ -24,6 +24,12 @@ const MAX_PARTS: u64 = 10_000;
 const PARALLEL_PARTS: usize = 3;
 /// Largest object copied by a single request.
 const MAX_COPY: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Length of all parts but the last one. It depends only on the size of the
+/// file, so an interrupted upload continues with the same division.
+fn part_length(size: u64) -> u64 {
+    PART.max(size.div_ceil(MAX_PARTS))
+}
 
 struct Client {
     http: Http,
@@ -198,6 +204,12 @@ impl Client {
         self.xml(Method::GET, "", &query, &[], Bytes::new()).await
     }
 
+    /// Starts an upload in parts and returns its identifier.
+    async fn begin(&self, key: &str) -> Result<String> {
+        let node = self.xml(Method::POST, key, &[("uploads", "")], &[], Bytes::new()).await?;
+        node.value("UploadId").map(str::to_owned).ok_or_else(|| Error::Integrity(msg!("net.no_upload_id")))
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         self.checked(Method::DELETE, key, &[], &[], Bytes::new()).await.map(|_| ())
     }
@@ -257,7 +269,7 @@ impl S3 {
 #[async_trait]
 impl Backend for S3 {
     fn capabilities(&self) -> Capabilities {
-        Capabilities { atomic_upload: true, server_copy: true, ..Capabilities::default() }
+        Capabilities { atomic_upload: true, resume_parts: true, server_copy: true, ..Capabilities::default() }
     }
 
     async fn list(&self, path: &str) -> Result<Vec<Entry>> {
@@ -326,17 +338,58 @@ impl Backend for S3 {
         if offset > 0 {
             return Err(Error::Unsupported(msg!("feature.s3_resume")));
         }
-        let part = PART.max(size.div_ceil(MAX_PARTS)) as usize;
-        Ok(Box::new(ObjectSink {
-            client: self.0.clone(),
-            key: key(path).to_owned(),
-            part,
-            buffer: BytesMut::with_capacity(part.min(size as usize)),
-            upload: None,
-            tasks: JoinSet::new(),
-            done: Vec::new(),
-            next: 1,
-        }))
+        Ok(Box::new(ObjectSink::new(self.0.clone(), key(path), size)))
+    }
+
+    async fn begin_parts(&self, path: &str, size: u64) -> Result<Option<String>> {
+        if size <= part_length(size) { Ok(None) } else { self.0.begin(key(path)).await.map(Some) }
+    }
+
+    async fn parts(&self, path: &str, upload: &str, size: u64) -> Result<Vec<Part>> {
+        let (length, mut marker, mut found) = (part_length(size), String::new(), Vec::new());
+        loop {
+            let mut query = vec![("uploadId", upload)];
+            if !marker.is_empty() {
+                query.push(("part-number-marker", &marker));
+            }
+            let page = self.0.xml(Method::GET, key(path), &query, &[], Bytes::new()).await?;
+            for part in page.all("Part") {
+                let number = |name: &str| part.value(name).and_then(|v| v.parse::<u64>().ok());
+                if let (Some(n), Some(length), Some(tag)) = (number("PartNumber"), number("Size"), part.value("ETag")) {
+                    found.push(Part { number: n as u32, length, tag: tag.to_owned() });
+                }
+            }
+            match page.value("NextPartNumberMarker") {
+                Some(next) if page.value("IsTruncated") == Some("true") && next != marker => {
+                    next.clone_into(&mut marker)
+                }
+                _ => break,
+            }
+        }
+        found.sort_by_key(|p| p.number);
+        // Parts are sent in parallel, so one of the last ones may be missing.
+        let last = size.div_ceil(length);
+        let fits = |(i, p): &(usize, Part)| {
+            let number = *i as u64 + 1;
+            let expected = if number == last { size - (last - 1) * length } else { length };
+            u64::from(p.number) == number && p.length == expected
+        };
+        Ok(found.into_iter().enumerate().take_while(fits).map(|(_, p)| p).collect())
+    }
+
+    async fn write_parts(&self, path: &str, upload: &str, done: Vec<Part>, size: u64) -> Result<Box<dyn Sink>> {
+        let mut sink = ObjectSink::new(self.0.clone(), key(path), size);
+        (sink.upload, sink.kept) = (Some(upload.to_owned()), true);
+        sink.next = done.len() as u32 + 1;
+        sink.done = done.into_iter().map(|p| (p.number, p.tag)).collect();
+        Ok(Box::new(sink))
+    }
+
+    async fn abort_parts(&self, path: &str, upload: &str) -> Result<()> {
+        match self.0.checked(Method::DELETE, key(path), &[("uploadId", upload)], &[], Bytes::new()).await {
+            Err(Error::NotFound(_)) => Ok(()),
+            other => other.map(|_| ()),
+        }
     }
 
     async fn mkdir(&self, path: &str) -> Result<()> {
@@ -407,12 +460,29 @@ struct ObjectSink {
     part: usize,
     buffer: BytesMut,
     upload: Option<String>,
+    /// Confirmed parts stay on the server when the upload is interrupted.
+    kept: bool,
     tasks: JoinSet<Result<(u32, String)>>,
     done: Vec<(u32, String)>,
     next: u32,
 }
 
 impl ObjectSink {
+    fn new(client: Arc<Client>, key: &str, size: u64) -> Self {
+        let part = part_length(size) as usize;
+        Self {
+            client,
+            key: key.to_owned(),
+            part,
+            buffer: BytesMut::with_capacity(part.min(size as usize)),
+            upload: None,
+            kept: false,
+            tasks: JoinSet::new(),
+            done: Vec::new(),
+            next: 1,
+        }
+    }
+
     async fn collect(&mut self) -> Result<()> {
         if let Some(result) = self.tasks.join_next().await {
             self.done.push(result.map_err(|_| Error::Cancelled)??);
@@ -423,11 +493,7 @@ impl ObjectSink {
     async fn send_part(&mut self, data: Bytes) -> Result<()> {
         let id = match &self.upload {
             Some(id) => id.clone(),
-            None => {
-                let node = self.client.xml(Method::POST, &self.key, &[("uploads", "")], &[], Bytes::new()).await?;
-                let id = node.value("UploadId").ok_or_else(|| Error::Integrity(msg!("net.no_upload_id")))?;
-                self.upload.insert(id.to_owned()).clone()
-            }
+            None => self.upload.insert(self.client.begin(&self.key).await?).clone(),
         };
         while self.tasks.len() >= PARALLEL_PARTS {
             self.collect().await?;
@@ -477,7 +543,10 @@ impl Sink for ObjectSink {
             self.client.checked(Method::PUT, &self.key, &[], &[], rest).await?;
             return Ok(true);
         }
-        self.send_part(rest).await?;
+        // All parts may have been confirmed before the connection was lost.
+        if !rest.is_empty() {
+            self.send_part(rest).await?;
+        }
         while !self.tasks.is_empty() {
             self.collect().await?;
         }
@@ -499,6 +568,9 @@ impl Drop for ObjectSink {
     /// Unfinished parts are invisible but would still be billed.
     fn drop(&mut self) {
         self.tasks.abort_all();
+        if self.kept {
+            return;
+        }
         if let (Some(id), Ok(runtime)) = (self.upload.take(), tokio::runtime::Handle::try_current()) {
             let (client, key) = (self.client.clone(), std::mem::take(&mut self.key));
             runtime.spawn(async move {

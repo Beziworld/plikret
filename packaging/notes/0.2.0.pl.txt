@@ -1,0 +1,15 @@
+Te same serwery na każdym komputerze, wdrożenia z poleceniami i kopie stron.
+
+Nowości:
+- Zaszyfrowana kopia menedżera serwerów i synchronizacja przez folder Dysku Google, OneDrive, Dropbox lub dysk sieciowy.
+- Transfery czekają na powrót sieci, a duże pliki w S3 wznawiają się od ostatniej części. Limit prędkości może zależeć od godziny.
+- Wdrożenia: polecenia SSH, osobny katalog dla każdego wydania, sprawdzenie strony, pliki zmienione między commitami Gita.
+- Szukanie w podkatalogach, uprawnienia całego drzewa, archiwa na serwerze, podgląd, zmiana wielu nazw, tunele SSH, łącza S3.
+- Zadania o ustalonej porze i zaszyfrowane kopie stron z bazą MySQL lub PostgreSQL.
+- Szablony Symfony, Next.js i strony statycznej.
+
+Warto wiedzieć:
+- Bez hasła kopii nie da się jej odczytać. Zapisz je poza komputerem.
+- Cofnięcie wdrożenia przywraca pliki, ale nie bazę danych.
+- Zadania działają przy uruchomionym programie i otwartym sejfie.
+- Dane z wersji 0.1 otwierają się bez zmian.

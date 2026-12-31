@@ -54,6 +54,7 @@ pub enum Signal {
 #[cfg(windows)]
 mod platform {
     use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     };
@@ -152,6 +153,84 @@ mod platform {
         }
     }
 
+    /// Copies text into a buffer that has to end with a zero.
+    fn fill(buffer: &mut [u16], text: &str) {
+        let room = buffer.len() - 1;
+        for (place, unit) in buffer[..room].iter_mut().zip(text.encode_utf16()) {
+            *place = unit;
+        }
+    }
+
+    /// The message belongs to an icon of a window that lives only as long as
+    /// the message is visible.
+    pub fn notify(title: &str, text: &str) {
+        use windows::Win32::UI::Shell::{
+            NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IDI_INFORMATION, LoadIconW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_INFO | NIF_TIP,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        fill(&mut data.szTip, title);
+        fill(&mut data.szInfoTitle, title);
+        fill(&mut data.szInfo, text);
+        // SAFETY: the window is created and destroyed by this thread, and the
+        // structure is complete and lives longer than both calls.
+        unsafe {
+            let name = HSTRING::from("STATIC");
+            let made = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                &name,
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            );
+            let Ok(window) = made else { return };
+            data.hWnd = window;
+            data.hIcon = LoadIconW(None, IDI_INFORMATION).unwrap_or_default();
+            if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                std::thread::sleep(super::NOTICE);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            }
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    pub fn space(path: &Path) -> Result<(u64, u64)> {
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: both numbers live until the call returns.
+        unsafe { GetDiskFreeSpaceExW(&HSTRING::from(path), Some(&mut free), Some(&mut total), None) }
+            .map_err(std::io::Error::from)?;
+        Ok((total, free))
+    }
+
+    pub fn sleep() -> Result<()> {
+        // SAFETY: the function takes only plain values.
+        let done = unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) };
+        if done { Ok(()) } else { Err(std::io::Error::last_os_error().into()) }
+    }
+
+    pub fn shut_down() -> Result<()> {
+        let folder = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let program = Path::new(&folder).join(r"System32\shutdown.exe");
+        // The pause lets this program save its state.
+        let status = std::process::Command::new(program).args(["/s", "/t", "10"]).status()?;
+        if status.success() { Ok(()) } else { Err(std::io::Error::other(status.to_string()).into()) }
+    }
+
     /// Handles of events, which may be used by any thread.
     struct Events([HANDLE; 2]);
     // SAFETY: event handles are not bound to the thread that created them.
@@ -194,6 +273,16 @@ mod platform {
     pub fn note_version(_: &Path, _: &str) -> Result<()> {
         Ok(())
     }
+    pub fn space(_: &Path) -> Result<(u64, u64)> {
+        Err(Error::Unsupported(msg!("feature.space")))
+    }
+    pub fn notify(_: &str, _: &str) {}
+    pub fn sleep() -> Result<()> {
+        Err(Error::Unsupported(msg!("system.power")))
+    }
+    pub fn shut_down() -> Result<()> {
+        Err(Error::Unsupported(msg!("system.power")))
+    }
     pub fn send(_: &Path, _: Signal) -> bool {
         false
     }
@@ -231,6 +320,31 @@ pub fn configure(store: &Store, program: &Path, background: Option<bool>, autost
 /// Corrects the version shown in the list of installed programs.
 pub fn note_version(install_dir: &Path, version: &str) -> Result<()> {
     platform::note_version(install_dir, version)
+}
+
+/// Time for which a notification stays on the screen.
+const NOTICE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Shows a system notification without waiting for its end.
+pub fn notify(title: &str, text: &str) {
+    let (title, text) = (title.to_owned(), text.to_owned());
+    // A missing notification must not stop the work it is about.
+    let _ = std::thread::Builder::new().name("notice".into()).spawn(move || platform::notify(&title, &text));
+}
+
+/// Size and free space of the disk that holds a directory, in bytes.
+pub fn space(path: &Path) -> Result<(u64, u64)> {
+    platform::space(path)
+}
+
+/// Puts the computer to sleep.
+pub fn sleep() -> Result<()> {
+    platform::sleep()
+}
+
+/// Turns the computer off after a few seconds.
+pub fn shut_down() -> Result<()> {
+    platform::shut_down()
 }
 
 /// Sends a message to the copy that uses this data directory. Returns `false`

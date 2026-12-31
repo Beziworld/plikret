@@ -1,10 +1,13 @@
 //! Single operations on files and directories, each recorded in the journal.
 
+use std::time::Duration;
+
 use chrono::Utc;
 use plikret_core::i18n::Message;
 use plikret_core::model::{EntryKind, Event, Location, Operation, TransferState};
 use plikret_core::rules::{Matcher, Rule};
-use plikret_core::{Error, Result, path as paths};
+use plikret_core::text::Document;
+use plikret_core::{Error, Result, msg, path as paths};
 use uuid::Uuid;
 
 use crate::Backend;
@@ -47,11 +50,54 @@ impl Guard {
     }
 }
 
+/// Longest validity of a temporary link, limited by the signature itself.
+pub const LINK_DAYS: u64 = 7;
+
+/// Temporary public link to a file.
+pub async fn link(hub: &Hub, place: &Location, valid: Duration) -> Result<String> {
+    if valid.is_zero() || valid > Duration::from_secs(LINK_DAYS * 86_400) {
+        return Err(Error::invalid(msg!("explore.bad_validity", days = LINK_DAYS)));
+    }
+    hub.open(place.profile, Access::Read).await?.presign(&place.path, valid).await
+}
+
+/// Largest text file read as a whole.
+pub const TEXT_LIMIT: u64 = 5 * 1024 * 1024;
+
+/// Reads a text file of limited size.
+pub async fn text(hub: &Hub, place: &Location) -> Result<Document> {
+    let backend = hub.open(place.profile, Access::Read).await?;
+    let entry = backend.stat(&place.path).await?.ok_or_else(|| Error::NotFound(place.path.clone().into()))?;
+    if entry.kind != EntryKind::File {
+        return Err(Error::invalid(msg!("transfer.not_file", path = place.path)));
+    }
+    let too_large = || Error::invalid(msg!("cli.large_text", path = place.path));
+    if entry.size > TEXT_LIMIT {
+        return Err(too_large());
+    }
+    let mut content = Vec::new();
+    let mut reader = backend.read(&place.path, 0).await?;
+    while let Some(chunk) = reader.next().await? {
+        content.extend_from_slice(&chunk);
+        // The file may grow while it is being read.
+        if content.len() as u64 > TEXT_LIMIT {
+            return Err(too_large());
+        }
+    }
+    Document::decode(&content).ok_or_else(|| Error::invalid(msg!("cli.binary", path = place.path)))
+}
+
 fn guard(hub: &Hub, place: &Location, tree: bool) -> Result<()> {
     Guard::new(hub, place.profile)?.check(&place.path, tree)
 }
 
-fn journal(hub: &Hub, place: &Location, operation: Operation, detail: Message, result: &Result<()>) -> Result<()> {
+pub(crate) fn journal(
+    hub: &Hub,
+    place: &Location,
+    operation: Operation,
+    detail: Message,
+    result: &Result<()>,
+) -> Result<()> {
     let (outcome, detail) = match result {
         Ok(()) => (TransferState::Done, detail),
         Err(e) => (TransferState::Failed, e.message()),
@@ -93,6 +139,21 @@ pub async fn rename(hub: &Hub, parent: &Location, from: &str, to: &str) -> Resul
     .await;
     journal(hub, &place, Operation::Rename, to.into(), &result)?;
     result
+}
+
+/// Changes several names in one directory without replacing anything.
+pub async fn rename_many(hub: &Hub, parent: &Location, pairs: &[(String, String)]) -> Result<()> {
+    let listing = hub.open(parent.profile, Access::Read).await?.list(&parent.path).await?;
+    let existing = listing.into_iter().map(|e| e.name).collect();
+    // Protected names are refused before the first change.
+    let guard = Guard::new(hub, parent.profile)?;
+    for name in pairs.iter().filter(|(a, b)| a != b).flat_map(|(a, b)| [a, b]) {
+        guard.check(&paths::join(&parent.path, name)?, true)?;
+    }
+    for (from, to) in plikret_core::rename::schedule(pairs, &existing)? {
+        rename(hub, parent, &from, &to).await?;
+    }
+    Ok(())
 }
 
 pub async fn set_mode(hub: &Hub, place: &Location, mode: u32) -> Result<()> {

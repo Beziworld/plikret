@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use plikret_core::flow::Retry;
 use plikret_core::model::{Event, Location, Operation, Overwrite, Profile, Signature, Transfer, TransferState};
 use plikret_core::{Error, Result};
 use tokio::sync::Notify;
@@ -18,12 +19,18 @@ use crate::engine::{self, Progress};
 use crate::hub::{self, DEFAULT_PER_HOST, FULL_LOAD, Hub, lock};
 
 pub const DEFAULT_PARALLEL: usize = 4;
-const RETRIES: u32 = 3;
 
 struct Running {
     cancel: CancellationToken,
     progress: Arc<Progress>,
     hosts: Vec<(Uuid, u32)>,
+}
+
+/// Attempts of a transfer that did not bring it any further.
+struct Trouble {
+    since: Instant,
+    failures: u32,
+    offset: u64,
 }
 
 #[derive(Default)]
@@ -35,11 +42,25 @@ struct State {
     running: HashMap<Uuid, Running>,
     /// Transfers waiting before another attempt.
     delayed: HashMap<Uuid, Instant>,
+    troubles: HashMap<Uuid, Trouble>,
     /// Requests that change the outcome of a running transfer.
     dropped: HashSet<Uuid>,
 }
 
 impl State {
+    /// Decides whether a transfer that lost its connection is repeated.
+    fn repeat(&mut self, t: &Transfer, retry: Retry) -> Option<Instant> {
+        let now = Instant::now();
+        let fresh = Trouble { since: now, failures: 0, offset: t.offset };
+        let trouble = self.troubles.entry(t.id).or_insert(fresh);
+        if t.offset > trouble.offset {
+            // Every connection that moved the file forward gives new attempts.
+            *trouble = Trouble { since: now, failures: 0, offset: t.offset };
+        }
+        trouble.failures += 1;
+        Some(now + retry.pause(trouble.failures, trouble.since.elapsed())?)
+    }
+
     fn reindex(&mut self) {
         self.index = self.items.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         let queued = self.items.iter().enumerate().filter(|(_, t)| t.state == TransferState::Queued);
@@ -66,6 +87,8 @@ pub struct Totals {
     pub finished: usize,
     pub attention: usize,
     pub bytes_left: u64,
+    /// Waiting transfers that will be repeated after a lost connection.
+    pub delayed: usize,
 }
 
 pub struct Queue {
@@ -75,6 +98,7 @@ pub struct Queue {
     wake: Notify,
     changed: Notify,
     parallel: AtomicUsize,
+    retry: Mutex<Retry>,
     revision: AtomicU64,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
@@ -91,6 +115,7 @@ impl Queue {
             wake: Notify::new(),
             changed: Notify::new(),
             parallel: AtomicUsize::new(DEFAULT_PARALLEL),
+            retry: Mutex::default(),
             revision: AtomicU64::new(0),
             on_change: Box::new(on_change),
         });
@@ -102,6 +127,10 @@ impl Queue {
     pub fn set_parallel(&self, count: usize) {
         self.parallel.store(count.clamp(1, 16), Ordering::Relaxed);
         self.wake.notify_one();
+    }
+
+    pub fn set_retry(&self, retry: Retry) {
+        *lock(&self.retry) = retry;
     }
 
     /// Number that grows with every change of the list.
@@ -141,7 +170,7 @@ impl Queue {
 
     pub fn totals(&self) -> Totals {
         let state = lock(&self.state);
-        let mut out = Totals::default();
+        let mut out = Totals { delayed: state.delayed.len(), ..Totals::default() };
         for t in &state.items {
             match t.state {
                 TransferState::Queued => out.waiting += 1,
@@ -167,6 +196,7 @@ impl Queue {
                     continue;
                 }
                 state.delayed.remove(id);
+                state.troubles.remove(id);
                 if let Some((true, t)) = state.change(*id, &mut change) {
                     saved.push(t);
                 }
@@ -235,10 +265,10 @@ impl Queue {
             let possible = !t.state.is_finished();
             if possible {
                 t.state = TransferState::Cancelled;
-                if t.part.is_some() {
+                if t.part.is_some() || t.upload.is_some() {
                     leftovers.push(t.clone());
                 }
-                t.part = None;
+                (t.part, t.upload) = (None, None);
             }
             possible
         })?;
@@ -249,11 +279,52 @@ impl Queue {
         Ok(())
     }
 
-    pub fn prioritize(&self, ids: &[Uuid], priority: i32) -> Result<()> {
-        self.edit(ids, |t| {
-            t.priority = priority;
-            true
+    /// Moves waiting transfers before another one, or to the end.
+    ///
+    /// Only the priorities that have to change are stored, so moving a file in
+    /// a long queue stays cheap.
+    pub fn move_before(&self, ids: &[Uuid], before: Option<Uuid>) -> Result<()> {
+        let mut priorities: HashMap<Uuid, i32> = HashMap::new();
+        {
+            let state = lock(&self.state);
+            let chosen: HashSet<_> = ids.iter().copied().filter(|id| Some(*id) != before).collect();
+            let (mut moved, mut rest) = (Vec::new(), Vec::new());
+            for &(Reverse(priority), i) in &state.order {
+                let place = if chosen.contains(&state.items[i].id) { &mut moved } else { &mut rest };
+                place.push((state.items[i].id, priority, i));
+            }
+            let at = before.and_then(|id| rest.iter().position(|r| r.0 == id)).unwrap_or(rest.len());
+            rest.splice(at..at, moved);
+            let mut next: Option<(Reverse<i32>, usize)> = None;
+            for &(id, priority, i) in rest.iter().rev() {
+                let mut place = (Reverse(priority), i);
+                if let Some(next) = next.filter(|n| place >= *n) {
+                    let same = (next.0, i);
+                    place = if same < next { same } else { (Reverse(next.0.0.saturating_add(1)), i) };
+                    priorities.insert(id, place.0.0);
+                }
+                next = Some(place);
+            }
+        }
+        let ids: Vec<_> = priorities.keys().copied().collect();
+        self.edit(&ids, |t| {
+            // A transfer may have started since the order was computed.
+            let waiting = t.state == TransferState::Queued;
+            if let Some(priority) = priorities.get(&t.id).filter(|_| waiting) {
+                t.priority = *priority;
+            }
+            waiting
         })
+    }
+
+    /// Repeats only the transfers that failed.
+    pub fn repeat_failed(&self) -> Result<usize> {
+        let ids: Vec<_> = {
+            let state = lock(&self.state);
+            state.items.iter().filter(|t| t.state == TransferState::Failed).map(|t| t.id).collect()
+        };
+        self.resume(&ids)?;
+        Ok(ids.len())
     }
 
     /// Removes an interrupted transfer of the same content from the list, so
@@ -265,8 +336,9 @@ impl Queue {
         content: Option<&Signature>,
     ) -> Result<Option<Transfer>> {
         let mut state = lock(&self.state);
-        let stopped =
-            |t: &Transfer| matches!(t.state, TransferState::Paused | TransferState::Failed) && t.part.is_some();
+        let stopped = |t: &Transfer| {
+            matches!(t.state, TransferState::Paused | TransferState::Failed) && (t.part.is_some() || t.upload.is_some())
+        };
         let same = |t: &Transfer| match (&t.source_state, content) {
             (Some(a), Some(b)) => a.same_state(b),
             _ => false,
@@ -379,7 +451,10 @@ impl Queue {
     async fn perform(&self, mut t: Transfer, cancel: CancellationToken, progress: Arc<Progress>) {
         // Stored first, so an interrupted run is noticed after a crash.
         let _ = self.hub.store.save_transfers(&self.owner, std::slice::from_ref(&t));
-        let result = engine::run(&self.hub, &mut t, &progress, &cancel).await;
+        let keep = |t: &Transfer| {
+            let _ = self.hub.store.save_transfers(&self.owner, std::slice::from_ref(t));
+        };
+        let result = engine::run(&self.hub, &mut t, &progress, &cancel, &keep).await;
         t.offset = progress.done.load(Ordering::Relaxed);
         let dropped = lock(&self.state).dropped.contains(&t.id);
         let mut retry = None;
@@ -392,9 +467,12 @@ impl Queue {
         {
             // Repeating the attempt for every file could block the account.
             self.hold(&t);
-        } else if t.state == TransferState::Failed && t.attempts <= RETRIES && result.is_err_and(|e| e.is_transient()) {
-            t.state = TransferState::Queued;
-            retry = Some(Instant::now() + Duration::from_secs(1 << (2 * t.attempts - 1)));
+        } else if t.state == TransferState::Failed && result.is_err_and(|e| e.is_transient()) {
+            let settings = *lock(&self.retry);
+            retry = lock(&self.state).repeat(&t, settings);
+            if retry.is_some() {
+                t.state = TransferState::Queued;
+            }
         }
         let _ = self.hub.store.save_transfers(&self.owner, std::slice::from_ref(&t));
         if t.state != TransferState::Queued && t.state != TransferState::Paused {
@@ -404,6 +482,9 @@ impl Queue {
             let mut state = lock(&self.state);
             state.running.remove(&t.id);
             state.dropped.remove(&t.id);
+            if retry.is_none() {
+                state.troubles.remove(&t.id);
+            }
             if let Some(at) = retry {
                 state.delayed.insert(t.id, at);
             }
@@ -437,6 +518,7 @@ fn event(t: &Transfer) -> Event {
 async fn schedule(queue: std::sync::Weak<Queue>) {
     loop {
         let Some(strong) = queue.upgrade() else { return };
+        strong.hub.limit.follow_clock();
         while let Some((t, cancel, progress)) = strong.next() {
             let queue = strong.clone();
             tokio::spawn(async move { queue.perform(t, cancel, progress).await });
@@ -445,5 +527,26 @@ async fn schedule(queue: std::sync::Weak<Queue>) {
         }
         // Regular waking serves delayed attempts and a dropped queue.
         let _ = tokio::time::timeout(Duration::from_millis(500), strong.wake.notified()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_gives_new_attempts() {
+        let place = |path: &str| Location { profile: None, path: path.into() };
+        let mut t = Transfer::new(Uuid::new_v4(), place("/a"), place("/b"), 100);
+        let mut state = State::default();
+        let retry = Retry { attempts: 2, delay: 1, wait: 0 };
+        let mut attempt = |offset| {
+            t.offset = offset;
+            state.repeat(&t, retry).is_some()
+        };
+        assert_eq!([0, 0, 0].map(&mut attempt), [true, true, false]);
+        assert_eq!([10, 10, 20, 20, 20].map(&mut attempt), [true, true, true, true, false]);
+        // A storage without resuming starts again, which is not a progress.
+        assert_eq!([5, 5].map(&mut attempt), [false, false]);
     }
 }

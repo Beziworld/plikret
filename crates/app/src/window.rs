@@ -141,6 +141,8 @@ impl Live {
             app.logic(ui.ctx());
             app.ui(ui);
         });
+        #[cfg(feature = "screenshots")]
+        crate::screenshots::check_names(&output.platform_output);
         self.input.handle_platform_output_with_event_loop(&self.window, events, output.platform_output);
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         let background = ctx.global_style().visuals.panel_fill;

@@ -128,6 +128,15 @@ fn write_pointer(install_dir: &Path, pointer: &Pointer) -> Result<()> {
     write_atomic(&install_dir.join(POINTER), text.as_bytes())
 }
 
+/// Waits until no other program holds the lock file and takes it.
+///
+/// The lock ends when the returned file is closed, also after a crash.
+pub(crate) fn exclusive(path: &Path) -> Result<fs::File> {
+    let file = fs::File::options().create(true).truncate(false).write(true).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Replaces a file so that readers see either the old or the new content.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;

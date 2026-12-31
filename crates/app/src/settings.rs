@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 use egui::{ScrollArea, ThemePreference, Ui};
+use plikret_core::flow::{HOURS, Hours, LIMIT, RETRY, Retry, format_time, parse_time};
 use plikret_core::i18n::{self, LANGUAGE, Language};
 use plikret_core::location::install_dir;
+use plikret_core::model::Profile;
 use plikret_core::store::TrustedHost;
 use plikret_core::system::{self, BACKGROUND};
 use plikret_core::text::printable;
@@ -15,9 +17,10 @@ use zeroize::Zeroizing;
 
 use crate::Action;
 use crate::commands::Do;
+use crate::copies::Copies;
 use crate::dialogs::{self, Confirmed, Dialog};
 use crate::editing::Editing;
-use crate::engine::{Engine, LIMIT, PARALLEL, VERIFY};
+use crate::engine::{Engine, PARALLEL, VERIFY};
 use crate::network::Network;
 use crate::theme::mono;
 use crate::updates::Updates;
@@ -33,6 +36,10 @@ pub struct Settings {
     pub theme: String,
     parallel: usize,
     limit: String,
+    retry: Retry,
+    hours: Hours,
+    /// Hours and the limit as typed by the user.
+    typed_hours: [String; 3],
     verify: bool,
     /// Minutes without activity after which the vault is locked.
     idle: u64,
@@ -44,13 +51,18 @@ pub struct Settings {
     password: Zeroizing<String>,
     repeated: Zeroizing<String>,
     pub hosts: Vec<TrustedHost>,
+    pub copies: Copies,
 }
 
 impl Settings {
     pub fn load(engine: &Engine) -> Result<Self> {
         let store = &engine.store;
         let limit: u32 = store.setting(LIMIT)?.unwrap_or(0);
+        let hours: Hours = store.setting(HOURS)?.unwrap_or(Hours { from: 8 * 60, to: 16 * 60, ..Hours::default() });
         Ok(Self {
+            retry: store.setting(RETRY)?.unwrap_or(Retry::PATIENT),
+            hours,
+            typed_hours: typed(hours),
             language: i18n::current(),
             theme: store.setting(THEME)?.unwrap_or_else(|| "system".into()),
             parallel: store.setting(PARALLEL)?.unwrap_or(DEFAULT_PARALLEL),
@@ -65,7 +77,22 @@ impl Settings {
             password: Zeroizing::default(),
             repeated: Zeroizing::default(),
             hosts: store.trusted_hosts()?,
+            copies: Copies::default(),
         })
+    }
+
+    /// Reads settings changed by another computer.
+    pub fn refresh(&mut self, engine: &Engine) -> Result<()> {
+        if let Some(language) = engine.store.setting(LANGUAGE)? {
+            i18n::set(language);
+        }
+        let copies = std::mem::take(&mut self.copies);
+        *self = Self { copies, ..Self::load(engine)? };
+        engine.queue.set_parallel(self.parallel);
+        engine.hub.limit.set_hours(self.usual(), self.hours);
+        engine.queue.set_retry(self.retry);
+        engine.context().set_theme(self.preference());
+        Ok(())
     }
 
     pub fn preference(&self) -> ThemePreference {
@@ -85,7 +112,14 @@ impl Settings {
         (self.idle > 0).then(|| Duration::from_secs(self.idle * 60))
     }
 
-    pub fn show(&mut self, ui: &mut Ui, editing: &mut Editing, engine: &Engine, actions: &mut Vec<Action>) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        editing: &mut Editing,
+        engine: &Engine,
+        profiles: &[Profile],
+        actions: &mut Vec<Action>,
+    ) {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             card(ui, |ui| self.general(ui, engine, actions));
             #[cfg(feature = "screenshots")]
@@ -93,10 +127,12 @@ impl Settings {
                 ui.scroll_to_cursor(Some(egui::Align::TOP));
             }
             card(ui, |ui| self.network.copying(ui, engine, actions));
+            card(ui, |ui| self.flow(ui, engine, actions));
             card(ui, |ui| self.network.connections(ui, engine, actions));
             card(ui, |ui| editor(ui, editing, engine, actions));
             card(ui, |ui| self.background(ui, engine, actions));
             card(ui, |ui| self.updates.show(ui, engine, actions));
+            card(ui, |ui| self.copies.show(ui, engine, profiles, actions));
             card(ui, |ui| self.vault(ui, engine, actions));
             card(ui, |ui| self.trusted(ui, actions));
             card(ui, |ui| data(ui, engine, actions));
@@ -130,7 +166,7 @@ impl Settings {
             if limit.lost_focus() {
                 let kib: u32 = self.limit.trim().parse().unwrap_or(0);
                 self.limit = if kib == 0 { String::new() } else { kib.to_string() };
-                engine.hub.limit.set_kib(kib);
+                engine.hub.limit.set_hours(kib, self.hours);
                 actions.push(Action::check(store.set_setting(LIMIT, &kib)));
             }
         });
@@ -138,6 +174,59 @@ impl Settings {
             actions.push(Action::check(store.set_setting(VERIFY, &self.verify)));
         }
         hint(ui, &t!("app.verify_hint"));
+    }
+
+    fn usual(&self) -> u32 {
+        self.limit.trim().parse().unwrap_or(0)
+    }
+
+    fn flow(&mut self, ui: &mut Ui, engine: &Engine, actions: &mut Vec<Action>) {
+        let store = &engine.store;
+        title(ui, &t!("flow.retries"));
+        let mut changed = false;
+        let attempts = numbers(&[0, 1, 3, 5, 10, 20], self.retry.attempts, |n| n.to_string());
+        let pauses = numbers(&[1, 2, 5, 10, 30, 60], self.retry.delay, |n| t!("flow.seconds", count = n));
+        let waits = numbers(&[0, 10, 30, 60, 240, 720], self.retry.wait, |n| {
+            if n == 0 { t!("flow.no_waiting") } else { t!("app.minutes", count = n) }
+        });
+        ui.columns(2, |c| {
+            changed |= choice(&mut c[0], &t!("flow.attempts"), &mut self.retry.attempts, &attempts);
+            changed |= choice(&mut c[1], &t!("flow.delay"), &mut self.retry.delay, &pauses);
+        });
+        changed |= choice(ui, &t!("flow.wait"), &mut self.retry.wait, &waits);
+        hint(ui, &t!("flow.wait_hint"));
+        if changed {
+            engine.queue.set_retry(self.retry);
+            actions.push(Action::check(store.set_setting(RETRY, &self.retry)));
+        }
+
+        ui.add_space(6.0);
+        let mut changed = switch(ui, &mut self.hours.enabled, &t!("flow.hours")).changed();
+        if self.hours.enabled {
+            ui.columns(3, |c| {
+                let names = [t!("flow.from"), t!("flow.to"), t!("flow.hours_limit")];
+                for ((ui, name), text) in c.iter_mut().zip(names).zip(&mut self.typed_hours) {
+                    changed |= field(ui, &name, text, false).lost_focus();
+                }
+            });
+        }
+        hint(ui, &t!("flow.hours_hint"));
+        if changed {
+            let read = || -> Result<Hours> {
+                let [from, to, kib] = &self.typed_hours;
+                let kib = if kib.trim().is_empty() { 0 } else { kib.trim().parse().unwrap_or(self.hours.kib) };
+                Ok(Hours { from: parse_time(from)?, to: parse_time(to)?, kib, ..self.hours })
+            };
+            match read() {
+                Ok(hours) => {
+                    self.hours = hours;
+                    engine.hub.limit.set_hours(self.usual(), hours);
+                    actions.push(Action::check(store.set_setting(HOURS, &hours)));
+                }
+                Err(e) => actions.push(Action::Toast(e.message().to_string(), Tone::Warn)),
+            }
+            self.typed_hours = typed(self.hours);
+        }
     }
 
     fn background(&mut self, ui: &mut Ui, engine: &Engine, actions: &mut Vec<Action>) {
@@ -225,6 +314,21 @@ impl Settings {
     }
 }
 
+fn typed(hours: Hours) -> [String; 3] {
+    let kib = if hours.kib == 0 { String::new() } else { hours.kib.to_string() };
+    [format_time(hours.from), format_time(hours.to), kib]
+}
+
+/// Usual values of a list together with the current one, which may come from
+/// the command line.
+fn numbers(usual: &[u32], current: u32, label: impl Fn(u32) -> String) -> Vec<(u32, String)> {
+    let mut all = usual.to_vec();
+    all.push(current);
+    all.sort_unstable();
+    all.dedup();
+    all.into_iter().map(|n| (n, label(n))).collect()
+}
+
 fn editor(ui: &mut Ui, editing: &mut Editing, engine: &Engine, actions: &mut Vec<Action>) {
     title(ui, &t!("app.editor"));
     let mut changed = dialogs::editor(ui, &mut editing.editor);
@@ -240,6 +344,7 @@ fn editor(ui: &mut Ui, editing: &mut Editing, engine: &Engine, actions: &mut Vec
 pub fn lock(engine: &Engine) {
     engine.vault().lock();
     engine.hub.disconnect();
+    engine.tunnels().clear();
 }
 
 fn data(ui: &mut Ui, engine: &Engine, actions: &mut Vec<Action>) {

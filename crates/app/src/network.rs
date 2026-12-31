@@ -1,7 +1,7 @@
 //! Settings of connections and of copying files.
 
 use egui::{TextEdit, Ui};
-use plikret_core::connection::{self, FtpMode, FtpProxy, FtpProxyKind, Proxy, ProxyKind};
+use plikret_core::connection::{self, FtpMode, FtpProxy, FtpProxyKind, Proxy, ProxyKind, Reach};
 use plikret_core::manner::{self, Existing, TransferType, Types};
 use plikret_core::{Error, Result, msg, t};
 use zeroize::Zeroizing;
@@ -68,6 +68,8 @@ impl Address {
 
 pub struct Network {
     ftp_active: bool,
+    /// External address and ports of data connections in the active mode.
+    reach: [String; 2],
     kind: ProxyKind,
     proxy: Address,
     ftp_kind: FtpProxyKind,
@@ -85,7 +87,9 @@ impl Network {
         let proxy: Proxy = store.setting(connection::PROXY)?.unwrap_or_default();
         let ftp: FtpProxy = store.setting(connection::FTP_PROXY)?.unwrap_or_default();
         let types: Types = store.setting(manner::TYPES)?.unwrap_or_default();
+        let reach: Reach = store.setting(connection::FTP_REACH)?.unwrap_or_default();
         Ok(Self {
+            reach: [reach.address.map(|a| a.to_string()).unwrap_or_default(), reach.ports_text()],
             ftp_active: store.setting(connection::FTP_ACTIVE)?.unwrap_or(false),
             kind: proxy.kind,
             proxy: Address::new(engine, &proxy.host, proxy.port, &proxy.user, Proxy::SECRET),
@@ -103,6 +107,7 @@ impl Network {
     #[cfg(feature = "screenshots")]
     pub fn show_example(&mut self) {
         self.types.mode = TransferType::Auto;
+        self.reach = ["203.0.113.7".into(), "50000-50100".into()];
         self.kind = ProxyKind::Socks5;
         self.ftp_kind = FtpProxyKind::Custom;
         "proxy.example".clone_into(&mut self.proxy.host);
@@ -161,6 +166,22 @@ impl Network {
             actions.push(Action::check(done));
         }
         hint(ui, &t!("app.ftp_mode_hint"));
+        let mut changed = false;
+        ui.columns(2, |c| {
+            let names = [t!("proxy.reach_address"), t!("proxy.reach_ports")];
+            for ((ui, name), text) in c.iter_mut().zip(names).zip(&mut self.reach) {
+                changed |= field(ui, &name, text, false).lost_focus();
+            }
+        });
+        hint(ui, &t!("proxy.reach_hint"));
+        if changed {
+            let done = Reach::parse(&self.reach[0], &self.reach[1])
+                .and_then(|reach| engine.store.set_setting(connection::FTP_REACH, &reach));
+            if done.is_ok() {
+                engine.hub.disconnect();
+            }
+            actions.push(Action::check(done));
+        }
 
         ui.add_space(6.0);
         let kinds = ProxyKind::ALL.map(|k| (k, k.label()));

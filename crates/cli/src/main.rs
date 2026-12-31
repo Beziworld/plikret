@@ -3,10 +3,13 @@
 mod admin;
 mod args;
 mod console;
+mod explore;
 mod files;
 mod mcp;
 mod plans;
 mod session;
+mod sync;
+mod tasks;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,7 +22,7 @@ use plikret_core::store::Store;
 use plikret_core::{Error, Result, msg, t};
 use serde_json::json;
 
-use crate::args::{Cli, Command, Config, Consent, Jobs, Projects, Sites, Trust, Vault};
+use crate::args::{Backup, Cli, Command, Config, Consent, Jobs, Projects, Sites, SyncAction, Tasks, Trust, Vault};
 use crate::console::Console;
 use crate::files::Direction;
 use crate::session::Session;
@@ -133,13 +136,24 @@ async fn run(session: &Arc<Session>, command: Command) -> Result<i32> {
         }
         Command::Projects { action } => admin::projects(session, action.unwrap_or(Projects::List)),
         Command::Ls { place } => files::list(session, &place).await,
+        Command::Find { place, conditions } => explore::find(session, &place, conditions).await,
+        Command::Size { sources } => explore::sizes(session, &sources).await,
+        Command::Chmod { sources, files, dirs } => {
+            explore::modes(session, &sources, files.as_deref(), dirs.as_deref()).await
+        }
+        Command::Rename { place, fields } => explore::rename(session, &place, fields).await,
+        Command::Pack { archive_name, sources } => explore::pack(session, &sources, &archive_name).await,
+        Command::Unpack { remote_file, into } => explore::unpack(session, &remote_file, into).await,
+        Command::Link { remote_file, hours } => explore::link(session, &remote_file, hours).await,
+        Command::Tunnel { site, address } => explore::tunnel(session, &site, &address).await,
         Command::Get(args) => files::transfer(session, &args, Direction::Get).await,
         Command::Put(args) => files::transfer(session, &args, Direction::Put).await,
         Command::Copy(args) => files::transfer(session, &args, Direction::Copy).await,
         Command::Diff { left, right } => files::diff(session, &left, &right).await,
-        Command::Plan { of, mode, max_deletes, out } => {
-            plans::plan(session, &of, mode, max_deletes, out.as_deref()).await
+        Command::Plan { of, mode, max_deletes, commits, out } => {
+            plans::plan(session, &of, mode, max_deletes, commits.as_deref(), out.as_deref()).await
         }
+        Command::Releases { action } => plans::releases(session, action).await,
         Command::Show { plan } => plans::show(session, &plan),
         Command::Apply { plan, replace, verify } => plans::apply(session, &plan, replace, verify).await,
         Command::Report { of, last } => plans::report(session, &of, last),
@@ -156,6 +170,10 @@ async fn run(session: &Arc<Session>, command: Command) -> Result<i32> {
         Command::Trust { action } => admin::trust(session, action.unwrap_or(Trust::List)).await,
         Command::Vault { action } => admin::vault(session, action.unwrap_or(Vault::Status)),
         Command::Config { action } => admin::config(session, action.unwrap_or(Config::Show)),
+        Command::Backup { action } => sync::backup(session, action.unwrap_or(Backup::List)),
+        Command::Sync { action } => sync::sync(session, action.unwrap_or(SyncAction::Status)),
+        Command::Tasks { action } => tasks::tasks(session, action.unwrap_or(Tasks::List)).await,
+        Command::Copies { action } => tasks::copies(session, action).await,
         Command::Update { install } => admin::update(session, install).await,
         Command::Mcp => mcp::serve(session.clone()).await,
     }

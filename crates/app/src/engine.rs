@@ -4,12 +4,15 @@
 //! can be repeated, so a question such as an unknown server or a locked vault
 //! interrupts it without losing what the user wanted to do.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use plikret_core::flow::{HOURS, LIMIT, RETRY, Retry};
+use plikret_core::git;
 use plikret_core::location::DataDir;
 use plikret_core::manner::Manner;
 use plikret_core::model::{Deployment, Entry, Location, Profile, TransferState};
@@ -24,7 +27,8 @@ use plikret_net::drafts::{self, Draft};
 use plikret_net::hub::{Access, Hub};
 use plikret_net::queue::{DEFAULT_PARALLEL, Queue};
 use plikret_net::shell::Shell;
-use plikret_net::{Backend, ops};
+use plikret_net::tunnel::Tunnel;
+use plikret_net::{Backend, ops, tasks};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +36,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::terminal;
+use crate::tools::{Task, Tool};
 
 /// Origin recorded in plans prepared by the window.
 pub const ORIGIN: &str = "app";
@@ -42,7 +47,6 @@ const STACK: usize = 8 * 1024 * 1024;
 
 pub const PARALLEL: &str = "parallel";
 pub const VERIFY: &str = "verify";
-pub const LIMIT: &str = "limit-kib";
 
 /// Panel that asked for a listing.
 pub type Side = usize;
@@ -71,6 +75,18 @@ pub enum Command {
         target: String,
         mode: Mode,
         max_deletes: usize,
+        /// Commits between which the files have to differ.
+        range: Option<(String, String)>,
+    },
+    /// Returns a project with releases to the previous one.
+    Return {
+        project: Uuid,
+        target: String,
+    },
+    /// Compares the text of a file before and after a plan.
+    Difference {
+        plan: Box<Plan>,
+        path: String,
     },
     /// Compares two opened directories with everything below them.
     Sync {
@@ -126,6 +142,14 @@ pub enum Command {
     Shell {
         place: Location,
     },
+    /// Searching, archives and other tools for files.
+    Tool(Box<Task>),
+    /// Carries out a saved task. One started by hand may ask questions.
+    Task {
+        id: Uuid,
+        name: String,
+        asked: bool,
+    },
 }
 
 /// Work that follows a successful plan.
@@ -146,7 +170,7 @@ pub enum Event {
         entries: Vec<Entry>,
     },
     Planned {
-        plan: Plan,
+        plan: Box<Plan>,
         /// What the settings say about existing files.
         decisions: Decisions,
         after: After,
@@ -159,7 +183,22 @@ pub enum Event {
     Unchanged(Draft),
     /// The version of the server is ready for a comparison.
     Theirs(Uuid, PathBuf),
+    Difference {
+        path: String,
+        text: String,
+    },
     Shell(Location, Shell),
+    /// Result of a tool, shown in its own window.
+    Tool(Box<Tool>),
+    /// A saved task ended.
+    Task {
+        id: Uuid,
+        name: String,
+        result: Result<tasks::Done>,
+    },
+    /// An opened tunnel with the address it was described by.
+    Tunnel(String, Tunnel),
+    Nothing,
     /// A single operation succeeded in this directory.
     Changed(Location),
     Connected(String),
@@ -179,6 +218,10 @@ pub struct Operation {
     id: Uuid,
     pub label: String,
     pub entries: AtomicUsize,
+    /// Finished and all bytes, when they are known.
+    pub bytes: [AtomicU64; 2],
+    /// Saved task carried out by this operation.
+    task: Option<Uuid>,
     pub cancel: CancellationToken,
 }
 
@@ -191,7 +234,11 @@ pub struct Engine {
     ctx: egui::Context,
     events: Sender<Event>,
     operations: Arc<Mutex<Vec<Arc<Operation>>>>,
+    tunnels: Mutex<Tunnels>,
 }
+
+/// Opened tunnels by server and description. A removed one is closed.
+type Tunnels = BTreeMap<(Uuid, String), Tunnel>;
 
 /// Forwards questions of servers to the window.
 struct Window {
@@ -230,7 +277,7 @@ impl Engine {
         let vault = Arc::new(Mutex::new(Vault::open(&data.vault())?));
         let operator = Window { events: events.clone(), ctx: ctx.clone() };
         let hub = Arc::new(Hub::new(store.clone(), vault, Arc::new(operator)));
-        hub.limit.set_kib(store.setting(LIMIT)?.unwrap_or(0));
+        hub.limit.set_hours(store.setting(LIMIT)?.unwrap_or(0), store.setting(HOURS)?.unwrap_or_default());
 
         // Nothing starts on its own after the program is opened again.
         let mut left = store.recover_transfers(OWNER)?;
@@ -245,12 +292,18 @@ impl Engine {
             Queue::start(hub.clone(), OWNER, move || ctx.request_repaint())?
         };
         queue.set_parallel(store.setting(PARALLEL)?.unwrap_or(DEFAULT_PARALLEL));
+        queue.set_retry(store.setting(RETRY)?.unwrap_or(Retry::PATIENT));
         let operations = Arc::default();
-        Ok((Self { data, store, hub, queue, runtime, ctx, events, operations }, inbox))
+        let tunnels = Mutex::default();
+        Ok((Self { data, store, hub, queue, runtime, ctx, events, operations, tunnels }, inbox))
     }
 
     pub fn vault(&self) -> MutexGuard<'_, Vault> {
         lock(&self.hub.vault)
+    }
+
+    pub fn tunnels(&self) -> MutexGuard<'_, Tunnels> {
+        lock(&self.tunnels)
     }
 
     pub fn operations(&self) -> Vec<Arc<Operation>> {
@@ -286,11 +339,22 @@ impl Engine {
         self.queue.totals().running > 0 || !lock(&self.operations).is_empty()
     }
 
+    pub fn is_running(&self, task: Uuid) -> bool {
+        lock(&self.operations).iter().any(|o| o.task == Some(task))
+    }
+
+    /// Stops a saved task.
+    pub fn cancel(&self, task: Uuid) {
+        lock(&self.operations).iter().filter(|o| o.task == Some(task)).for_each(|o| o.cancel.cancel());
+    }
+
     pub fn send(&self, command: Command) {
         let operation = Arc::new(Operation {
             id: Uuid::new_v4(),
             label: command.label(),
             entries: AtomicUsize::new(0),
+            bytes: Default::default(),
+            task: if let Command::Task { id, .. } = &command { Some(*id) } else { None },
             cancel: CancellationToken::new(),
         });
         lock(&self.operations).push(operation.clone());
@@ -299,6 +363,7 @@ impl Engine {
             hub: self.hub.clone(),
             queue: self.queue.clone(),
             backups: self.data.backups(),
+            work: self.data.work(),
             drafts: self.data.drafts(),
             operation: operation.clone(),
             ctx: self.ctx.clone(),
@@ -326,6 +391,8 @@ impl Command {
             Self::Copy { target, .. } => t!("app.op_compare", path = target.path),
             Self::Delete { root, .. } => t!("app.op_delete", path = root.path),
             Self::Deploy { target, .. } => t!("app.op_compare", path = target),
+            Self::Return { .. } => t!("app.op_restore"),
+            Self::Difference { path, .. } => t!("app.op_compare", path = path),
             Self::Sync { target, .. } => t!("app.op_compare", path = target.path),
             Self::Restore { .. } => t!("app.op_restore"),
             Self::Execute { label, .. } => label.clone(),
@@ -337,6 +404,8 @@ impl Command {
             Self::Edit { name, .. } => t!("app.op_download", name),
             Self::Theirs { draft } => t!("app.op_download", name = draft.name),
             Self::Shell { .. } => t!("app.shell"),
+            Self::Tool(task) => task.label(),
+            Self::Task { name, .. } => name.clone(),
             Self::Publish { draft } => t!("app.op_compare", path = draft.name),
         }
     }
@@ -347,6 +416,7 @@ struct Worker {
     hub: Arc<Hub>,
     queue: Arc<Queue>,
     backups: PathBuf,
+    work: PathBuf,
     drafts: PathBuf,
     operation: Arc<Operation>,
     ctx: egui::Context,
@@ -387,14 +457,32 @@ impl Worker {
                 let manner = Manner::load(&self.store, target.profile.is_some())?;
                 let (plan, decisions) =
                     deploy::prepare_copy(hub, source, target, names, &manner, cancel, &progress).await?;
-                Ok(Event::Planned { plan, decisions, after: After::Nothing, ask })
+                Ok(Event::Planned { plan: Box::new(plan), decisions, after: After::Nothing, ask })
             }
             Command::Delete { root, names } => {
                 self.writable(&root)?;
                 let plan = deploy::prepare_deletion(hub, &root, &names, cancel, &progress).await?;
-                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Clear { root, names }, ask: true })
+                Ok(Event::Planned {
+                    plan: Box::new(plan),
+                    decisions: Decisions::new(),
+                    after: After::Clear { root, names },
+                    ask: true,
+                })
             }
-            Command::Deploy { project, target, mode, max_deletes } => {
+            Command::Return { project, target } => {
+                let project = self.store.find_project(&project.to_string())?;
+                let plan = deploy::prepare_return(hub, &project, &target, None).await?;
+                let decisions = Decisions::new();
+                Ok(Event::Planned { plan: Box::new(plan), decisions, after: After::Nothing, ask: true })
+            }
+            Command::Difference { plan, path } => {
+                let text = tokio::select! {
+                    result = deploy::difference(hub, &plan, &path) => result?,
+                    () = cancel.cancelled() => return Err(Error::Cancelled),
+                };
+                Ok(Event::Difference { path, text })
+            }
+            Command::Deploy { project, target, mode, max_deletes, range } => {
                 let project = self.store.find_project(&project.to_string())?;
                 let profile = project
                     .targets
@@ -402,21 +490,60 @@ impl Worker {
                     .map(|t| self.store.profile(t.profile))
                     .transpose()?
                     .ok_or_else(|| Error::NotFound(target.clone().into()))?;
-                let pair = Pair::of_project(&project, &target, &profile)?;
+                let mut pair = Pair::of_project(&project, &target, &profile)?;
+                if let Some((from, to)) = range {
+                    pair.range = Some(git::changes(Path::new(&project.local_root), &from, &to)?);
+                }
                 let options = Options { max_deletes, ..Options::new(mode) };
                 let plan = deploy::prepare(hub, &pair, options, cancel, &progress).await?.plan;
-                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Nothing, ask: true })
+                Ok(Event::Planned {
+                    plan: Box::new(plan),
+                    decisions: Decisions::new(),
+                    after: After::Nothing,
+                    ask: true,
+                })
             }
             Command::Sync { source, target, mode, max_deletes } => {
                 self.writable(&target)?;
                 let pair = self.pair(source, target)?;
                 let options = Options { max_deletes, ..Options::new(mode) };
                 let plan = deploy::prepare(hub, &pair, options, cancel, &progress).await?.plan;
-                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Nothing, ask: true })
+                Ok(Event::Planned {
+                    plan: Box::new(plan),
+                    decisions: Decisions::new(),
+                    after: After::Nothing,
+                    ask: true,
+                })
             }
             Command::Restore { job, withdraw } => {
                 let plan = deploy::prepare_restore(hub, &self.backups, job, &[], withdraw).await?;
-                Ok(Event::Planned { plan, decisions: Decisions::new(), after: After::Nothing, ask: true })
+                Ok(Event::Planned {
+                    plan: Box::new(plan),
+                    decisions: Decisions::new(),
+                    after: After::Nothing,
+                    ask: true,
+                })
+            }
+            Command::Task { id, name, asked } => {
+                let task = self.store.find_task(&id.to_string())?;
+                let desk = tasks::Desk {
+                    hub,
+                    queue: &|_, _| Ok(self.queue.clone()),
+                    backups: &self.backups,
+                    work: &self.work,
+                    cancel,
+                    progress: &|done, total| {
+                        self.operation.bytes[0].store(done, Ordering::Relaxed);
+                        self.operation.bytes[1].store(total, Ordering::Relaxed);
+                    },
+                };
+                match tasks::carry_out(&desk, &task, asked).await {
+                    // The window can ask about these and then repeat the command.
+                    Err(e @ (Error::VaultLocked | Error::UnknownHost { .. } | Error::HostChanged { .. })) if asked => {
+                        Err(e)
+                    }
+                    result => Ok(Event::Task { id, name, result }),
+                }
             }
             Command::Execute { plan, after, .. } => {
                 let verify = self.store.setting(VERIFY)?.unwrap_or(false);
@@ -475,7 +602,7 @@ impl Worker {
                 }
                 let plan = drafts::prepare(hub, &self.drafts, &draft, cancel).await?;
                 Ok(Event::Planned {
-                    plan,
+                    plan: Box::new(plan),
                     decisions: Decisions::new(),
                     after: After::Sent { draft, sha256 },
                     ask: true,
@@ -488,6 +615,12 @@ impl Worker {
                     () = cancel.cancelled() => return Err(Error::Cancelled),
                 };
                 Ok(Event::Shell(place, session))
+            }
+            Command::Tool(task) => {
+                if let Some(place) = task.changes() {
+                    self.writable(place)?;
+                }
+                task.run(&self.hub, cancel, &progress).await
             }
             Command::Theirs { draft } => {
                 let path = drafts::theirs(hub, &self.drafts, &draft, cancel).await?;
@@ -511,7 +644,16 @@ impl Worker {
         }
         let server = target.profile.and(place).map(|p| format!("{} ", deploy::describe(&p)));
         let label = format!("{}{}", server.unwrap_or_default(), target.path);
-        Ok(Pair { label, project: None, source, target, rules: RuleSet::default(), only: None })
+        Ok(Pair {
+            label,
+            project: None,
+            source,
+            target,
+            rules: RuleSet::default(),
+            only: None,
+            range: None,
+            steps: Default::default(),
+        })
     }
 
     /// Reports a read-only profile before any work begins.
@@ -522,5 +664,5 @@ impl Worker {
 
 /// Whether the plan contains anything to do or to decide.
 pub fn is_empty(plan: &Plan) -> bool {
-    plan.actions.iter().all(|a| a.kind == ActionKind::Skip)
+    !plan.changes_something() && plan.actions.iter().all(|a| a.kind == ActionKind::Skip)
 }

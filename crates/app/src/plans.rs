@@ -1,11 +1,12 @@
 //! Review of a plan, plans waiting for a consent and the history.
 
 use chrono::Utc;
-use egui::{self, Align, Layout, ScrollArea, Sense, Ui, vec2};
+use egui::{self, Align, Layout, Role, ScrollArea, Sense, Ui, WidgetInfo, vec2};
 use plikret_core::manner::Existing;
 use plikret_core::model::{Deployment, Environment, Event, Profile, TransferState};
 use plikret_core::plan::{ActionKind, Plan};
 use plikret_core::store::StoredPlan;
+use plikret_core::tasks::is_left;
 use plikret_core::text::{printable, size};
 use plikret_core::{Error, Result, t};
 use plikret_net::deploy::{self, Decisions};
@@ -15,10 +16,12 @@ use crate::Action;
 use crate::dialogs::{Dialog, decide};
 use crate::engine::{After, Command, Engine, ORIGIN};
 use crate::files::environment;
+use crate::icons::Icon;
 use crate::theme::palette;
 use crate::transfers::journal;
 use crate::widgets::{
-    Kind, Tone, arrow, badge, button, card, cell, choice, field, hint, input, local_time, notice, title,
+    Kind, Tone, arrow, badge, button, card, cell, choice, field, hint, icon_button, input, local_time, named, notice,
+    title,
 };
 
 const ROW: f32 = 30.0;
@@ -67,7 +70,7 @@ impl Review {
     }
 
     pub fn has_no_actions(&self) -> bool {
-        self.plan.actions.is_empty()
+        self.plan.actions.is_empty() && !self.plan.changes_something()
     }
 
     /// Whether the plan can run without any question.
@@ -102,15 +105,22 @@ impl Review {
 
     /// Records the consent and starts the execution.
     pub fn approve(&self, engine: &Engine) -> Result<Option<Command>> {
-        if let Some((_, digest)) = &self.stored {
-            engine.store.decide_plan(self.plan.plan_id, digest, true)?;
-            // The program that prepared the plan executes it itself.
-            return Ok(None);
-        }
-        for profile in &self.changed {
-            profile.ensure_writable()?;
-        }
-        let digest = engine.store.save_plan(&self.plan, ORIGIN)?;
+        let digest = match &self.stored {
+            Some((origin, digest)) if !is_left(origin) => {
+                engine.store.decide_plan(self.plan.plan_id, digest, true)?;
+                // The program that prepared the plan executes it itself.
+                return Ok(None);
+            }
+            stored => {
+                for profile in &self.changed {
+                    profile.ensure_writable()?;
+                }
+                match stored {
+                    Some((_, digest)) => digest.clone(),
+                    None => engine.store.save_plan(&self.plan, ORIGIN)?,
+                }
+            }
+        };
         engine.store.decide_plan(self.plan.plan_id, &digest, true)?;
         let label = printable(&self.plan.target_label);
         Ok(Some(Command::Execute { plan: self.plan.plan_id, label, after: self.after.clone() }))
@@ -141,7 +151,7 @@ impl Review {
                 environment(ui, p.environment);
             }
             if let Some((origin, _)) = &self.stored {
-                badge(ui, &t!("app.origin", name = origin), Tone::Info);
+                badge(ui, &t!("app.origin", name = author(origin)), Tone::Info);
             }
             let s = self.plan.summary();
             let open = s.conflicts + s.blocked;
@@ -176,7 +186,10 @@ impl Review {
                 }
             });
         }
-        self.table(ui);
+        if !self.rows.is_empty() {
+            self.table(ui, actions);
+        }
+        crate::steps::planned(ui, &self.plan);
 
         let s = self.plan.summary();
         let production = self.changed.iter().find(|p| p.environment == Environment::Prod);
@@ -189,7 +202,7 @@ impl Review {
             field(ui, &label, &mut self.typed, false);
         }
         let named = production.is_none_or(|p| p.name == self.typed);
-        let ready = s.conflicts + s.blocked == 0 && s.writes + s.deletes > 0 && named;
+        let ready = s.conflicts + s.blocked == 0 && self.plan.changes_something() && named;
         let (label, kind) = if self.stored.is_some() {
             (t!("app.approve"), Kind::Danger)
         } else if s.deletes > 0 || production.is_some() {
@@ -208,9 +221,10 @@ impl Review {
         choice.is_some()
     }
 
-    fn table(&mut self, ui: &mut Ui) {
+    fn table(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui.ctx());
-        let height = (ui.available_height() - 170.0).clamp(120.0, 380.0);
+        let height =
+            (ui.available_height() - 170.0 - if self.plan.steps.is_empty() { 0.0 } else { 150.0 }).clamp(120.0, 380.0);
         let mut decision = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -223,7 +237,7 @@ impl Review {
                         let options = before.choices(self.original.mode);
                         if !options.is_empty() && self.stored.is_none() {
                             let mut kind = now.kind;
-                            egui::ComboBox::from_id_salt(("decision", *row))
+                            let list = egui::ComboBox::from_id_salt(("decision", *row))
                                 .width(130.0)
                                 .icon(arrow)
                                 .selected_text(kind.label())
@@ -234,10 +248,20 @@ impl Review {
                                         }
                                     }
                                 });
+                            let name = printable(&format!("{}: {}", before.path, now.kind.label()));
+                            list.response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, &name));
                         } else {
                             let (rect, _) = ui.allocate_exact_size(vec2(130.0, ROW), Sense::hover());
                             let ink = if now.kind == ActionKind::Delete { p.danger } else { p.muted };
                             cell(ui, rect.with_min_x(rect.left() + 9.0), now.kind.label(), ink, false);
+                        }
+                        let both = before.kind.changes_something() || before.kind == ActionKind::Conflict;
+                        let both = both
+                            && !matches!(before.kind, ActionKind::Create | ActionKind::CreateBack)
+                            && before.kind != ActionKind::Delete;
+                        if icon_button(ui, Icon::FileText, 24.0, both, &t!("app.show_difference")).clicked() {
+                            let plan = Box::new(self.original.clone());
+                            actions.push(Action::Send(Command::Difference { plan, path: before.path.clone() }));
                         }
                         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
                         let reason = (rect.width() * 0.34).max(150.0);
@@ -260,6 +284,11 @@ impl Review {
             self.plan = self.original.with_decisions(&self.decisions);
         }
     }
+}
+
+/// Name of the program that prepared a plan, without identifiers.
+fn author(origin: &str) -> String {
+    if is_left(origin) { t!("app.origin_task") } else { printable(origin) }
 }
 
 /// Lists that change rarely, so they are read only on demand.
@@ -296,7 +325,7 @@ impl History {
                     title(ui, &printable(&stored.plan.target_label));
                     let s = stored.plan.summary();
                     ui.horizontal(|ui| {
-                        badge(ui, &t!("app.origin", name = stored.origin), Tone::Info);
+                        badge(ui, &t!("app.origin", name = author(&stored.origin)), Tone::Info);
                         badge(ui, &t!("app.plan_writes", count = s.writes, size = size(s.bytes)), Tone::Ok);
                         if s.deletes > 0 {
                             badge(ui, &t!("app.plan_deletes", count = s.deletes), Tone::Danger);
@@ -341,7 +370,7 @@ impl History {
                             actions.push(Action::Send(Command::Restore { job: d.id, withdraw: self.withdraw }));
                         }
                         if button(ui, &t!("app.details"), Kind::Ghost).clicked() {
-                            actions.push(Action::ask(Dialog::Report(d.clone())));
+                            actions.push(Action::ask(Dialog::Report(Box::new(d.clone()))));
                         }
                         hint(ui, &t!("app.files", count = d.items.len()));
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -353,6 +382,7 @@ impl History {
         });
         ui.separator();
         let search = ui.add(input(&mut self.query).hint_text(t!("app.search")).desired_width(280.0));
+        let search = named(search, &t!("app.search"));
         if search.changed() {
             match engine.store.events(&self.query, EVENTS) {
                 Ok(events) => self.events = events,

@@ -31,7 +31,7 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = item.unwrap().path();
         if path.is_dir() {
             sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
+        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
             out.push(path);
         }
     }

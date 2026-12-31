@@ -3,6 +3,7 @@
 use std::fs::{File, TryLockError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use plikret_core::flow;
 use plikret_core::location::DataDir;
 use plikret_core::model::{Location, Profile, TransferState};
 use plikret_core::store::{Store, TrustedHost};
@@ -126,6 +127,9 @@ impl Session {
         }
         self.store.save_transfers(owner, &left)?;
         let queue = Queue::start(self.hub.clone(), owner, || {})?;
+        queue.set_retry(self.store.setting(flow::RETRY)?.unwrap_or_default());
+        let hours = self.store.setting(flow::HOURS)?.unwrap_or_default();
+        self.hub.limit.set_hours(self.store.setting(flow::LIMIT)?.unwrap_or(0), hours);
         queue.clear_finished()?;
         Ok(OwnQueue { queue, _lock: lock })
     }

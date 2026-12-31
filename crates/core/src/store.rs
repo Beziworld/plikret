@@ -58,6 +58,19 @@ pub struct TrustedHost {
     pub fingerprint: String,
 }
 
+/// Changes of the site manager stored together or not at all.
+#[derive(Default)]
+pub struct SiteChanges {
+    pub profiles: Vec<Profile>,
+    pub removed_profiles: Vec<Uuid>,
+    pub projects: Vec<Project>,
+    pub removed_projects: Vec<Uuid>,
+    /// Identities accepted by the user, which replace the remembered ones.
+    pub hosts: Vec<TrustedHost>,
+    pub removed_hosts: Vec<String>,
+    pub settings: BTreeMap<String, serde_json::Value>,
+}
+
 /// State of a plan waiting for or carrying a human decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -182,6 +195,59 @@ impl Store {
         })
     }
 
+    /// Mark of the current content, different after every change of the
+    /// database made by this or another program.
+    pub fn revision(&self) -> Result<Revision> {
+        revision(&self.db())
+    }
+
+    /// Applies all changes or none; `confirm` runs right before the commit.
+    ///
+    /// Returns `false` without any change when the database is no longer in the
+    /// state for which the changes were prepared. References between profiles and projects are checked on the final state,
+    /// so the order of changes does not matter.
+    pub fn change_sites(
+        &self,
+        changes: &SiteChanges,
+        at: Revision,
+        confirm: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            if revision(tx)? != at {
+                return Ok(false);
+            }
+            for id in &changes.removed_projects {
+                tx.execute("DELETE FROM projects WHERE id = ?1", [id.to_string()])?;
+            }
+            for id in &changes.removed_profiles {
+                tx.execute("DELETE FROM profiles WHERE id = ?1", [id.to_string()])?;
+            }
+            changes.profiles.iter().try_for_each(|p| put_profile(tx, p))?;
+            for project in &changes.projects {
+                project.targets.values().try_for_each(|t| t.rules.compile().map(drop))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO projects (id, data) VALUES (?1, ?2)",
+                    params![project.id.to_string(), serde_json::to_string(project)?],
+                )?;
+            }
+            for host in &changes.removed_hosts {
+                tx.execute("DELETE FROM hosts WHERE host = ?1", [host])?;
+            }
+            for host in &changes.hosts {
+                tx.execute(
+                    "INSERT OR REPLACE INTO hosts VALUES (?1, ?2, ?3, ?4)",
+                    params![host.host, host.key, host.fingerprint, Utc::now().timestamp()],
+                )?;
+            }
+            for (key, value) in &changes.settings {
+                tx.execute("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", params![key, value.to_string()])?;
+            }
+            check_references(tx)?;
+            confirm()?;
+            Ok(true)
+        })
+    }
+
     pub fn delete_profile(&self, id: Uuid) -> Result<()> {
         let used = self.projects()?.into_iter().find(|p| p.targets.values().any(|t| t.profile == id));
         if let Some(project) = used {
@@ -268,8 +334,14 @@ impl Store {
 
     pub fn save_transfers(&self, owner: &str, transfers: &[Transfer]) -> Result<()> {
         self.transaction(|tx| {
-            let mut insert =
-                tx.prepare_cached("INSERT OR REPLACE INTO transfers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+            // An existing row is updated in place: its number decides the order
+            // of transfers created within the same millisecond.
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO transfers (id, job, owner, state, priority, created, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO UPDATE SET job = excluded.job, owner = excluded.owner, state = excluded.state,
+                 priority = excluded.priority, created = excluded.created, data = excluded.data",
+            )?;
             for t in transfers {
                 insert.execute(params![
                     t.id.to_string(),
@@ -459,6 +531,20 @@ impl Store {
         Ok(plans)
     }
 
+    /// Plans with a consent that were not executed yet.
+    pub fn approved_plans(&self) -> Result<Vec<StoredPlan>> {
+        let now = Utc::now();
+        let mut plans = self.plans_where("WHERE state = ?1 ORDER BY created", "approved")?;
+        plans.retain(|p| p.plan.expires_at > now);
+        Ok(plans)
+    }
+
+    /// Rejects plans of one origin that still wait for a decision.
+    pub fn withdraw_plans(&self, origin: &str) -> Result<()> {
+        self.db().execute("UPDATE plans SET state = 'rejected' WHERE origin = ?1 AND state = 'pending'", [origin])?;
+        Ok(())
+    }
+
     /// Records a decision for the exact content identified by `digest`.
     pub fn decide_plan(&self, id: Uuid, digest: &str, approve: bool) -> Result<()> {
         let next = if approve { "approved" } else { "rejected" };
@@ -585,6 +671,19 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.db().execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// All values whose keys begin with a prefix.
+    pub fn settings_with<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT value FROM settings WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        let rows = query.query_map([prefix], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        parse_all(&rows)
+    }
+
     fn transaction<T>(&self, work: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut db = self.db();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -604,6 +703,40 @@ impl Store {
         let text: Option<String> = self.db().query_row(sql, [id.to_string()], |r| r.get(0)).optional()?;
         text.map(|t| Ok(serde_json::from_str(&t)?)).transpose()
     }
+}
+
+/// Refuses a state in which a project or a jump host points to nothing.
+/// See [`Store::revision`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+    /// Changes with every commit of another connection.
+    others: i64,
+    /// Rows changed by this connection.
+    own: i64,
+}
+
+fn revision(db: &Connection) -> Result<Revision> {
+    Ok(Revision {
+        others: db.query_row("PRAGMA data_version", [], |r| r.get(0))?,
+        own: db.query_row("SELECT total_changes()", [], |r| r.get(0))?,
+    })
+}
+
+fn check_references(tx: &Tx<'_>) -> Result<()> {
+    let read = |sql: &str| -> Result<Vec<String>> {
+        let mut query = tx.prepare(sql)?;
+        Ok(query.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    };
+    let profiles: Vec<Profile> = parse_all(&read("SELECT data FROM profiles")?)?;
+    let projects: Vec<Project> = parse_all(&read("SELECT data FROM projects")?)?;
+    let known: std::collections::HashSet<_> = profiles.iter().map(|p| p.id).collect();
+    if let Some(p) = profiles.iter().find(|p| p.jump.is_some_and(|j| !known.contains(&j))) {
+        return Err(Error::Conflict(msg!("store.used_as_jump", name = p.name)));
+    }
+    if let Some(p) = projects.iter().find(|p| p.targets.values().any(|t| !known.contains(&t.profile))) {
+        return Err(Error::Conflict(msg!("store.used_by_project", name = p.name)));
+    }
+    Ok(())
 }
 
 fn put_profile(tx: &Tx<'_>, profile: &Profile) -> Result<()> {
@@ -717,6 +850,20 @@ mod tests {
         assert!(s.recover_transfers("cli").unwrap().is_empty());
         let list = s.recover_transfers("okno").unwrap();
         assert_eq!((list[0].state, list[0].offset), (TransferState::Paused, 5));
+    }
+
+    #[test]
+    fn saving_a_transfer_again_keeps_its_place() {
+        let s = Store::in_memory().unwrap();
+        let loc = |p: &str| Location { profile: None, path: p.into() };
+        let mut list = ["a", "b", "c"].map(|name| Transfer::new(Uuid::new_v4(), loc(name), loc(name), 1));
+        // Transfers of one job are often created within the same millisecond.
+        let created = list[0].created;
+        list.iter_mut().for_each(|t| t.created = created);
+        s.save_transfers("test", &list).unwrap();
+        list[0].offset = 1;
+        s.save_transfers("test", &list[..1]).unwrap();
+        assert_eq!(s.transfers("test").unwrap(), list);
     }
 
     #[test]

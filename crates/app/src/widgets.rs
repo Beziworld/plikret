@@ -285,6 +285,12 @@ pub fn input(value: &mut String) -> TextEdit<'_> {
     TextEdit::singleline(value).margin(Margin::symmetric(10, 7))
 }
 
+/// Gives a screen reader the name of a field that has no label next to it.
+pub fn named(field: Response, name: &str) -> Response {
+    field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, name));
+    field
+}
+
 /// Text field with a label above it.
 pub fn field(ui: &mut Ui, label: &str, value: &mut String, password: bool) -> Response {
     ui.vertical(|ui| {

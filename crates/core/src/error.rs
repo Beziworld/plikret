@@ -31,6 +31,8 @@ pub enum Error {
     Protected(Message),
     Integrity(Message),
     Unsupported(Message),
+    /// A command or the check of a site after a deployment failed.
+    Step(Message),
     Cancelled,
     VaultLocked,
     Database(#[from] rusqlite::Error),
@@ -54,6 +56,7 @@ impl Error {
             Self::Consent(m) => nested("error.consent", m),
             Self::Protected(m) => nested("error.protected", m),
             Self::Integrity(m) => nested("error.integrity", m),
+            Self::Step(m) => nested("error.step", m),
             Self::Unsupported(m) => nested("error.unsupported", m),
             Self::UnknownHost { host, fingerprint, .. } => msg!("error.unknown_host", host, fingerprint),
             Self::HostChanged { host, known, presented } => msg!("error.host_changed", host, known, presented),
@@ -82,6 +85,7 @@ impl Error {
             Self::Consent(_) | Self::Protected(_) | Self::VaultLocked => 5,
             Self::Integrity(_) => 7,
             Self::Cancelled => 8,
+            Self::Step(_) => 9,
         }
     }
 

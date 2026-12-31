@@ -39,7 +39,7 @@ pub fn title_bar(ui: &mut Ui, logo: Option<&TextureHandle>, types: TransferType)
     let p = palette(ui.ctx());
     let area = ui.max_rect();
     // Widgets added later lie above the area that moves the window.
-    let handle = ui.interact(area, Id::unique("title-bar"), Sense::click_and_drag());
+    let handle = ui.interact(area, Id::unique("title-bar"), Sense::CLICK | Sense::DRAG);
     if handle.drag_started_by(PointerButton::Primary) {
         ui.send_viewport_cmd(ViewportCommand::StartDrag);
     }
@@ -123,6 +123,7 @@ fn menus(ui: &mut Ui, types: TransferType) -> Option<Do> {
                 Some(Do::EditPath),
                 None,
                 Some(Do::NewDir),
+                Some(Do::Preview),
                 Some(Do::Edit),
                 Some(Do::Rename),
                 Some(Do::Mode),
@@ -135,6 +136,7 @@ fn menus(ui: &mut Ui, types: TransferType) -> Option<Do> {
                 Some(Do::Show(View::Files)),
                 Some(Do::Show(View::Sites)),
                 Some(Do::Show(View::Projects)),
+                Some(Do::Show(View::Tasks)),
                 Some(Do::Show(View::Consents)),
                 Some(Do::Show(View::History)),
                 None,
@@ -173,7 +175,15 @@ fn menus(ui: &mut Ui, types: TransferType) -> Option<Do> {
                 Some(Do::Bookmark),
                 Some(Do::Swap),
                 Some(Do::Link),
+                None,
+                Some(Do::Find),
+                Some(Do::Sizes),
+                Some(Do::Pack),
+                Some(Do::Unpack),
+                Some(Do::PublicLink),
+                None,
                 Some(Do::Shell),
+                Some(Do::Tunnels),
                 None,
                 Some(Do::Lock),
             ],
@@ -314,8 +324,13 @@ pub fn status_bar(ui: &mut Ui, engine: &Engine, transfers: &str, waiting: usize,
                     operation.cancel.cancel();
                 }
                 let entries = operation.entries.load(Ordering::Relaxed);
-                let text =
-                    if entries > 0 { format!("{} ({entries})", operation.label) } else { operation.label.clone() };
+                let [done, total] = [0, 1].map(|i: usize| operation.bytes[i].load(Ordering::Relaxed));
+                let detail = match (done.min(total) * 100).checked_div(total) {
+                    Some(percent) => format!(" ({percent}%)"),
+                    None if entries > 0 => format!(" ({entries})"),
+                    None => String::new(),
+                };
+                let text = format!("{}{detail}", operation.label);
                 ui.add(egui::Label::new(RichText::new(text).size(12.0)).truncate());
                 ui.add(egui::Spinner::new().size(12.0));
             }

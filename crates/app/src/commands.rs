@@ -11,7 +11,7 @@ use crate::View;
 use crate::icons::Icon;
 use crate::sites::full_name;
 use crate::theme::palette;
-use crate::widgets::{RADIUS, cell, cell_with, icon, input};
+use crate::widgets::{RADIUS, cell, cell_with, icon, input, named};
 
 const SHELL_KEYS: &str = "Ctrl+`";
 
@@ -29,6 +29,15 @@ pub enum Do {
     Mode,
     Delete,
     NewDir,
+    /// Searches in the opened directory and everything below it.
+    Find,
+    Preview,
+    Sizes,
+    Pack,
+    Unpack,
+    /// Creates a temporary link to a file in S3.
+    PublicLink,
+    Tunnels,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -70,7 +79,7 @@ pub enum Do {
 
 impl Do {
     /// Commands offered by the search, most common first.
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 57] = [
         Self::NewSite,
         Self::Right,
         Self::Left,
@@ -96,6 +105,13 @@ impl Do {
         Self::Swap,
         Self::Link,
         Self::Shell,
+        Self::Find,
+        Self::Preview,
+        Self::Sizes,
+        Self::Pack,
+        Self::Unpack,
+        Self::PublicLink,
+        Self::Tunnels,
         Self::Pause,
         Self::Resume,
         Self::Clear,
@@ -108,6 +124,7 @@ impl Do {
         Self::Show(View::Files),
         Self::Show(View::Sites),
         Self::Show(View::Projects),
+        Self::Show(View::Tasks),
         Self::Show(View::Consents),
         Self::Show(View::History),
         Self::Show(View::Settings),
@@ -153,6 +170,13 @@ impl Do {
             Self::Link => t!("app.link"),
             Self::Swap => t!("app.swap"),
             Self::Shell => t!("app.shell"),
+            Self::Find => t!("tools.find"),
+            Self::Preview => t!("tools.preview"),
+            Self::Sizes => t!("tools.sizes"),
+            Self::Pack => t!("tools.pack"),
+            Self::Unpack => t!("tools.unpack"),
+            Self::PublicLink => t!("tools.link"),
+            Self::Tunnels => t!("tools.tunnels"),
             Self::Type(mode) => t!("app.type_of", name = mode.label()),
             Self::Pause => t!("app.pause_all"),
             Self::Resume => t!("app.resume_all"),
@@ -200,6 +224,12 @@ impl Do {
             Self::Link => Icon::Link2,
             Self::Swap => Icon::ArrowLeftRight,
             Self::Shell => Icon::SquareTerminal,
+            Self::Find => Icon::Search,
+            Self::Preview => Icon::Image,
+            Self::Sizes => Icon::HardDrive,
+            Self::Pack | Self::Unpack => Icon::FileArchive,
+            Self::PublicLink => Icon::Link2,
+            Self::Tunnels => Icon::ArrowLeftRight,
             Self::Type(TransferType::Auto) => Icon::File,
             Self::Type(TransferType::Ascii) => Icon::FileText,
             Self::Type(TransferType::Binary) => Icon::FileArchive,
@@ -230,6 +260,8 @@ impl Do {
             Self::Rename => "F2",
             Self::Delete => "Delete",
             Self::NewDir => "F7",
+            Self::Find => "Ctrl+Shift+F",
+            Self::Preview => "F3",
             Self::Filter => "Ctrl+F",
             Self::EditPath => "Ctrl+L",
             Self::Bookmark => "Ctrl+D",
@@ -260,6 +292,8 @@ impl Do {
             (command, Key::N, Self::NewSite),
             (command, Key::B, Self::Sidebar),
             (command, Key::J, Self::Dock),
+            // The longer combination comes first, because the shorter one also matches it.
+            (command | Modifiers::SHIFT, Key::F, Self::Find),
             (command, Key::F, Self::Filter),
             (command, Key::L, Self::EditPath),
             (command, Key::Backtick, Self::Shell),
@@ -269,6 +303,7 @@ impl Do {
             (command | Modifiers::SHIFT, Key::Tab, Self::PreviousTab),
             (command, Key::Tab, Self::NextTab),
             (command, Key::W, Self::CloseTab),
+            (Modifiers::NONE, Key::F3, Self::Preview),
             (Modifiers::NONE, Key::F4, Self::Edit),
             (command, Key::A, Self::SelectAll),
             (command, Key::D, Self::Bookmark),
@@ -361,6 +396,7 @@ impl Search {
         let (down, up) = (step(Key::ArrowDown), step(Key::ArrowUp));
         let field = ui.add(input(&mut self.query).hint_text(t!("app.palette")).desired_width(f32::INFINITY));
         let accepted = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let field = named(field, &t!("app.palette"));
         field.request_focus();
         if field.changed() {
             self.current = 0;

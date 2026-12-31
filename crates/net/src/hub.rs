@@ -10,11 +10,13 @@ use plikret_core::model::{Auth, Entry, Profile, Protocol};
 use plikret_core::store::Store;
 use plikret_core::vault::Vault;
 use plikret_core::{Error, Result, msg, t};
+use russh::client::Msg;
+use russh::{Channel, ChannelMsg};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::backend::{Backend, Capabilities, Context, Credentials, Operator, Question, Sink, Source};
+use crate::backend::{Backend, Capabilities, Context, Credentials, Operator, Part, Question, Sink, Source};
 use crate::ftp::Ftp;
 use crate::limit::Limiter;
 use crate::local::Local;
@@ -304,7 +306,9 @@ impl Hub {
             Auth::Anonymous | Auth::Agent => return Ok((Credentials::default(), false)),
             Auth::Ask => None,
             _ => {
-                let vault = lock(&self.vault);
+                let mut vault = lock(&self.vault);
+                // The password may have been changed by another program.
+                vault.refresh()?;
                 let id = profile.secret_id();
                 if vault.is_locked() && vault.contains(&id) {
                     return Err(Error::VaultLocked);
@@ -418,6 +422,18 @@ impl Backend for Lease<'_> {
     async fn home(&self) -> Result<String> {
         self.backend.home().await
     }
+    async fn begin_parts(&self, path: &str, size: u64) -> Result<Option<String>> {
+        self.change()?.begin_parts(path, size).await
+    }
+    async fn parts(&self, path: &str, upload: &str, size: u64) -> Result<Vec<Part>> {
+        self.backend.parts(path, upload, size).await
+    }
+    async fn write_parts(&self, path: &str, upload: &str, done: Vec<Part>, size: u64) -> Result<Box<dyn Sink>> {
+        self.change()?.write_parts(path, upload, done, size).await
+    }
+    async fn abort_parts(&self, path: &str, upload: &str) -> Result<()> {
+        self.change()?.abort_parts(path, upload).await
+    }
     async fn list(&self, path: &str) -> Result<Vec<Entry>> {
         self.backend.list(path).await
     }
@@ -462,6 +478,15 @@ impl Backend for Lease<'_> {
     }
     async fn presign(&self, path: &str, valid: Duration) -> Result<String> {
         self.backend.presign(path, valid).await
+    }
+    async fn exec(&self, command: &str) -> Result<(Channel<Msg>, Vec<ChannelMsg>)> {
+        self.change()?.exec(command).await
+    }
+    async fn forward(&self, host: &str, port: u16) -> Result<Channel<Msg>> {
+        self.change()?.forward(host, port).await
+    }
+    async fn examine(&self, command: &str) -> Result<(Channel<Msg>, Vec<ChannelMsg>)> {
+        self.backend.examine(command).await
     }
     fn is_alive(&self) -> bool {
         self.backend.is_alive()

@@ -1,10 +1,13 @@
 //! Projects: a local directory, its targets, rules and deployment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use egui::{self, Align, Layout, RichText, ScrollArea, Ui};
+use plikret_core::git::{self, Commit};
 use plikret_core::model::{Profile, Project, Target};
 use plikret_core::plan::Mode;
+use plikret_core::portable;
 use plikret_core::rules::Rule;
 use plikret_core::templates::{self, Template};
 use plikret_core::text::printable;
@@ -16,8 +19,9 @@ use crate::dialogs::{Confirmed, Dialog, modes};
 use crate::engine::{Command, Engine};
 use crate::files::environment;
 use crate::sites::full_name;
+use crate::steps::Form;
 use crate::theme::{mono, palette};
-use crate::widgets::{Kind, Tone, button, button_if, card, choice, field, hint, input, title};
+use crate::widgets::{Kind, Tone, button, button_if, card, choice, field, hint, input, named, switch, title};
 
 pub struct Projects {
     pub list: Vec<Project>,
@@ -29,6 +33,11 @@ pub struct Projects {
     root: String,
     pattern: String,
     protect: bool,
+    /// Forms of steps, one for every target.
+    forms: HashMap<(Uuid, String), Form>,
+    /// Latest commits of a project, read when a range is chosen.
+    commits: Option<(Uuid, Vec<Commit>)>,
+    range: (String, String),
 }
 
 impl Default for Projects {
@@ -43,6 +52,9 @@ impl Default for Projects {
             root: String::new(),
             pattern: String::new(),
             protect: true,
+            forms: HashMap::new(),
+            commits: None,
+            range: Default::default(),
         }
     }
 }
@@ -94,6 +106,9 @@ impl Projects {
     }
 
     fn create(&mut self, dir: &std::path::Path, engine: &Engine) -> Result<String> {
+        if dir.join(portable::FILE).is_file() {
+            return self.load(dir, engine);
+        }
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if name.is_empty() || self.list.iter().any(|p| p.name == name) {
             return Err(Error::Conflict(msg!("cli.name_taken", name)));
@@ -109,6 +124,47 @@ impl Projects {
         engine.store.save_project(&project)?;
         self.current = Some(project.id);
         Ok(template.map(|t| format!("{}. {}", t.name(), t.hint())).unwrap_or_default())
+    }
+
+    /// Adds the project described by a file in its directory.
+    fn load(&mut self, dir: &Path, engine: &Engine) -> Result<String> {
+        let loaded = portable::load(&dir.join(portable::FILE), dir, &engine.store.profiles()?)?;
+        if self.list.iter().any(|p| p.name == loaded.project.name) {
+            return Err(Error::Conflict(msg!("cli.name_taken", name = loaded.project.name)));
+        }
+        engine.store.save_project(&loaded.project)?;
+        self.current = Some(loaded.project.id);
+        if loaded.missing.is_empty() {
+            return Ok(t!("portable.loaded"));
+        }
+        Ok(t!("portable.missing", names = printable(&loaded.missing.join(", "))))
+    }
+
+    /// Choice of commits between which the files have to differ.
+    fn range(&mut self, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
+        let mut on = self.commits.as_ref().is_some_and(|(id, _)| *id == project.id);
+        if switch(ui, &mut on, &t!("git.only_changed")).changed() {
+            self.commits = None;
+            if on {
+                match git::recent(Path::new(&project.local_root)) {
+                    Ok(list) => {
+                        let id = |i: usize| list.get(i).map(|c| c.id.clone()).unwrap_or_default();
+                        self.range = (id(1), id(0));
+                        self.commits = Some((project.id, list));
+                    }
+                    Err(e) => actions.push(Action::after(Err::<(), Error>(e))),
+                }
+            }
+        }
+        if let Some((_, list)) = self.commits.as_ref().filter(|(id, _)| *id == project.id) {
+            let label = |c: &Commit| format!("{}  {}", c.id.get(..8).unwrap_or(&c.id), printable(&c.title));
+            let items: Vec<_> = list.iter().map(|c| (c.id.clone(), label(c))).collect();
+            ui.columns(2, |c| {
+                choice(&mut c[0], &t!("git.from"), &mut self.range.0, &items);
+                choice(&mut c[1], &t!("git.to"), &mut self.range.1, &items);
+            });
+            hint(ui, &t!("git.range_hint"));
+        }
     }
 
     fn details(
@@ -130,6 +186,12 @@ impl Projects {
                 });
             });
             hint(ui, &project.local_root);
+            if button(ui, &t!("portable.save"), Kind::Ghost).on_hover_text(t!("portable.save_hint")).clicked() {
+                let dialog = rfd::FileDialog::new().set_directory(&project.local_root).set_file_name(portable::FILE);
+                if let Some(file) = dialog.save_file() {
+                    actions.push(Action::after(portable::save(project, profiles, &file)));
+                }
+            }
             if let Some(t) = project.template.as_deref().and_then(Template::by_id) {
                 hint(ui, &format!("{}. {}", t.name(), t.hint()));
             }
@@ -139,6 +201,7 @@ impl Projects {
                     field(&mut c[1], &t!("app.max_deletes"), &mut self.max_deletes, false);
                 }
             });
+            self.range(ui, project, actions);
         });
         for (name, target) in &project.targets {
             self.target(ui, project, name, target, engine, profiles, actions);
@@ -172,7 +235,10 @@ impl Projects {
             return Err(Error::Conflict(msg!("cli.name_taken", name)));
         }
         let rules = p.template.as_deref().and_then(Template::by_id).map(Template::rules).unwrap_or_default();
-        p.targets.insert(name, Target { profile: site, root: paths::normalize(&self.root)?, rules });
+        p.targets.insert(
+            name,
+            Target { profile: site, root: paths::normalize(&self.root)?, rules, steps: Default::default() },
+        );
         engine.store.save_project(&p)
     }
 
@@ -197,6 +263,9 @@ impl Projects {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     compare = button(ui, &t!("app.compare"), Kind::Secondary).clicked();
+                    if target.steps.releases.is_some() && button(ui, &t!("steps.return"), Kind::Ghost).clicked() {
+                        actions.push(Action::Send(Command::Return { project: project.id, target: name.into() }));
+                    }
                     if let Some(p) = site {
                         let place = format!("{}: {}", printable(&full_name(p)), printable(&target.root));
                         let text = RichText::new(&place).size(12.5).color(palette(ui.ctx()).muted);
@@ -215,6 +284,7 @@ impl Projects {
                         target: name.into(),
                         mode: self.mode,
                         max_deletes,
+                        range: self.commits.as_ref().filter(|c| c.0 == project.id).map(|_| self.range.clone()),
                     })),
                     Err(_) => {
                         let text = msg!("app.bad_number", text = self.max_deletes).to_string();
@@ -229,6 +299,19 @@ impl Projects {
             .id_salt(name)
             .show(ui, |ui| {
                 self.rules(ui, project, name, target, engine, actions);
+            });
+            let steps = egui::CollapsingHeader::new(t!("steps.title")).id_salt((name, "steps"));
+            // Configured commands are visible at once, because they run on the server.
+            steps.default_open(!target.steps.is_empty()).show(ui, |ui| {
+                let form = self.forms.entry((project.id, name.into())).or_insert_with(|| Form::new(&target.steps));
+                if form.show(ui) {
+                    let done = form.build().and_then(|steps| edit_rules(engine, project.id, name, |t| t.steps = steps));
+                    actions.push(match done {
+                        Ok(()) => Action::Toast(t!("steps.saved"), Tone::Ok),
+                        Err(e) => Action::after(Err::<(), Error>(e)),
+                    });
+                    actions.push(Action::Reload);
+                }
             });
         });
     }
@@ -267,7 +350,10 @@ impl Projects {
             }
         }
         ui.horizontal(|ui| {
-            ui.add(input(&mut self.pattern).hint_text(t!("app.pattern")).desired_width(220.0));
+            named(
+                ui.add(input(&mut self.pattern).hint_text(t!("app.pattern")).desired_width(220.0)),
+                &t!("app.pattern"),
+            );
             ui.selectable_value(&mut self.protect, true, t!("cli.protected"));
             ui.selectable_value(&mut self.protect, false, t!("cli.excluded"));
             if button_if(ui, !self.pattern.trim().is_empty(), &t!("app.add"), Kind::Secondary).clicked() {

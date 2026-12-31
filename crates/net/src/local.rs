@@ -91,6 +91,7 @@ impl Backend for Local {
             server_copy: true,
             checksum: true,
             atomic_upload: false,
+            resume_parts: false,
         }
     }
 

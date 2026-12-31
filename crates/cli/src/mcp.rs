@@ -384,7 +384,7 @@ impl Server {
         if is_sensitive(&place.path) {
             return Err(Error::Protected(msg!("cli.sensitive", path = place.path)));
         }
-        let text = files::text(&self.session, &place).await?.text;
+        let text = plikret_net::ops::text(&self.session.hub, &place).await?.text;
         let total = text.lines().count();
         let (mut page, mut lines, mut room) = (String::new(), 0, TEXT_PAGE);
         for line in text.lines().skip(p.offset) {
@@ -550,9 +550,12 @@ impl Server {
             .map(|a| json!({"action": a.kind, "path": a.path, "size": a.size, "reason": a.reason.to_string()}))
             .collect();
         let mut value = json!({"target": plan.target_label, "summary": summary, "actions": actions, "actionsLeftOut": important.len() - actions.len()});
+        if !plan.steps.is_empty() {
+            value["steps"] = json!(plan.steps);
+        }
         if summary.conflicts + summary.blocked > 0 {
             value["state"] = "unresolved".into();
-        } else if summary.writes + summary.deletes == 0 {
+        } else if !plan.changes_something() {
             value["state"] = "nothing to do".into();
         } else {
             self.session.store.save_plan(plan, ORIGIN)?;
@@ -658,6 +661,12 @@ fn finished(d: &plikret_core::model::Deployment) -> Result<Value> {
         .filter_map(|i| i.error.as_ref().map(|e| json!({"path": i.path, "state": i.state, "error": e.to_string()})))
         .take(PAGE)
         .collect();
+    // The output of commands may show secrets of the server, so agents do not get it.
+    let steps: Vec<_> = d
+        .steps
+        .iter()
+        .map(|s| json!({"stage": s.stage, "what": s.what, "error": s.error.as_ref().map(ToString::to_string)}))
+        .collect();
     let state = if d.finished.is_none() {
         "running or interrupted"
     } else if d.code == 0 {
@@ -666,7 +675,7 @@ fn finished(d: &plikret_core::model::Deployment) -> Result<Value> {
         "failed"
     };
     Ok(
-        json!({"plan": d.plan, "deployment": d.id, "state": state, "code": d.code, "items": d.items.len(), "failed": failed,
+        json!({"plan": d.plan, "deployment": d.id, "state": state, "code": d.code, "items": d.items.len(), "failed": failed, "steps": steps,
         "error": d.error.as_ref().map(ToString::to_string)}),
     )
 }

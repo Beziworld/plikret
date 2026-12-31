@@ -64,3 +64,9 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 2. Push the tag `v<version>`. The `Release` workflow builds, signs and publishes the files.
 
 The signing key is the secret `PLIKRET_SIGNING_KEY` in the environment `release`. The public key is in `crates/net/update-keys.txt`. Without the private key no update can be released for installed copies, so keep a backup of it outside the computer.
+
+`packaging/build.ps1` also makes Authenticode signatures when `PLIKRET_CERTIFICATE` holds the thumbprint of a code signing certificate. The release workflow does not set it, because the step that gives the runner access to the certificate depends on its provider.
+
+After a release is published, `packaging/winget.ps1` creates and validates the manifest for `winget`.
+
+[Data formats](docs/en/formats.md) lists the rules for changing stored data and JSON output. Files in `crates/core/tests/data` were made by released versions, so never regenerate them.

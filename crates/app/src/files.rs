@@ -11,9 +11,10 @@ use egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Modifiers, Pos2, Rect, Role, ScrollArea,
     Sense, Stroke, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
-use plikret_core::model::{Entry, EntryKind, Environment, Location, Profile};
+use plikret_core::model::{Entry, EntryKind, Environment, Location, Profile, Protocol};
 use plikret_core::text::{printable, size};
 use plikret_core::{path as paths, t};
+use plikret_net::explore::archive_stem;
 
 use crate::Action;
 use crate::commands::Do;
@@ -22,6 +23,7 @@ use crate::dialogs::{Dialog, NameFor};
 use crate::engine::{Command, Side};
 use crate::icons::Icon;
 use crate::theme::{Palette, palette, semibold};
+use crate::tools::{self, Task, Tool};
 use crate::widgets::{
     Kind, RADIUS, Tone, badge, button, cell, cell_with, focus_ring, icon, icon_button, input, local_time, menu_item,
 };
@@ -418,6 +420,33 @@ impl Panel {
             Do::Mode => self.change_mode(actions),
             Do::NewDir => actions.push(Action::ask(Dialog::name(NameFor::NewDir, self.place.clone(), ""))),
             Do::Refresh => actions.push(Action::Send(self.refresh())),
+            Do::Find if !self.place.path.is_empty() => actions.push(tools::ask(Tool::find(self.place.clone()))),
+            Do::Preview | Do::PublicLink => {
+                let file = self.entries.iter().find(|e| self.selected.contains(&e.name) && e.kind != EntryKind::Dir);
+                let path = file.and_then(|e| paths::join(&self.place.path, &e.name).ok());
+                let place = path.map(|path| Location { profile: self.place.profile, path });
+                actions.extend(place.map(|place| match command {
+                    Do::Preview => Action::Send(Command::Tool(Box::new(Task::Preview { place }))),
+                    _ => tools::ask(Tool::AskLink { place, hours: "24".into() }),
+                }));
+            }
+            Do::Sizes if !self.selected.is_empty() => {
+                let task = Task::Sizes { place: self.place.clone(), names: self.names() };
+                actions.push(Action::Send(Command::Tool(Box::new(task))));
+            }
+            Do::Pack if !self.selected.is_empty() => {
+                let names = self.names();
+                let name = if names.len() == 1 { &names[0] } else { paths::file_name(&self.place.path) };
+                let archive = format!("{}.tar.gz", if name.is_empty() { "archive" } else { name });
+                actions.push(tools::ask(Tool::Pack { parent: self.place.clone(), names, archive }));
+            }
+            Do::Unpack => {
+                let archive = self.names().into_iter().find(|n| archive_stem(n).is_some());
+                actions.extend(archive.map(|archive| {
+                    let into = archive_stem(&archive).unwrap_or_default().to_owned();
+                    tools::ask(Tool::Unpack { parent: self.place.clone(), archive, into })
+                }));
+            }
             Do::Back | Do::Forward => actions.extend(self.travel(command == Do::Back).map(Action::Send)),
             Do::Filter => (self.filtering, self.focus) = (true, Some(Field::Filter)),
             Do::EditPath => (self.editing, self.focus) = (true, Some(Field::Path)),
@@ -428,8 +457,9 @@ impl Panel {
     fn change_mode(&self, actions: &mut Vec<Action>) {
         let first = self.entries.iter().find(|e| self.selected.contains(&e.name)).and_then(|e| e.mode);
         if let (Some(mode), true) = (first, self.place.profile.is_some()) {
-            let mode = format!("{:03o}", mode & 0o7777);
-            actions.push(Action::ask(Dialog::name(NameFor::Mode(self.names()), self.place.clone(), &mode)));
+            let mut chosen = self.entries.iter().filter(|e| self.selected.contains(&e.name));
+            let tree = chosen.any(|e| e.kind == EntryKind::Dir);
+            actions.push(tools::ask(Tool::modes(self.place.clone(), self.names(), mode, tree)));
         }
     }
 
@@ -440,8 +470,12 @@ impl Panel {
     }
 
     fn rename(&self, actions: &mut Vec<Action>) {
-        if let [name] = self.names().as_slice() {
-            actions.push(Action::ask(Dialog::name(NameFor::Rename(name.clone()), self.place.clone(), name)));
+        match self.names().as_slice() {
+            [] => {}
+            [name] => {
+                actions.push(Action::ask(Dialog::name(NameFor::Rename(name.clone()), self.place.clone(), name)));
+            }
+            names => actions.push(tools::ask(Tool::rename(self.place.clone(), names.to_vec()))),
         }
     }
 
@@ -642,7 +676,7 @@ impl Panel {
 
     fn list(&mut self, ui: &mut Ui, around: &Around, actions: &mut Vec<Action>) {
         let space = (ui.available_height() - FOOTER).max(ROW);
-        let (area, background) = ui.allocate_exact_size(vec2(ui.available_width(), space), Sense::click());
+        let (area, background) = ui.allocate_exact_size(vec2(ui.available_width(), space), Sense::CLICK);
         let background_menu = |ui: &mut Ui, panel: &mut Self, actions: &mut Vec<Action>| {
             for command in [Do::NewDir, Do::SelectAll, Do::Refresh] {
                 if menu_item(ui, command.icon(), &command.label(), command.keys()) {
@@ -784,10 +818,10 @@ impl Panel {
                 drag_label(ui, pointer, &t!("app.selected_count", count = self.selected.len()));
             }
         }
-        response.context_menu(|ui| self.menu(ui, &entry, actions));
+        response.context_menu(|ui| self.menu(ui, &entry, around.profiles, actions));
     }
 
-    fn menu(&mut self, ui: &mut Ui, entry: &Entry, actions: &mut Vec<Action>) {
+    fn menu(&mut self, ui: &mut Ui, entry: &Entry, profiles: &[Profile], actions: &mut Vec<Action>) {
         ui.spacing_mut().item_spacing.y = 0.0;
         let (sign, copy) = if self.side == 0 { (Icon::ArrowRight, Do::Right) } else { (Icon::ArrowLeft, Do::Left) };
         if menu_item(ui, sign, &t!("app.copy_other"), copy.keys()) {
@@ -795,13 +829,22 @@ impl Panel {
         }
         let mut commands = Vec::new();
         if entry.kind == EntryKind::File {
-            commands.push(Do::Edit);
+            commands.extend([Do::Preview, Do::Edit]);
         }
-        if self.selected.len() == 1 {
-            commands.push(Do::Rename);
-        }
+        commands.push(Do::Rename);
         if entry.mode.is_some() && self.place.profile.is_some() {
             commands.push(Do::Mode);
+        }
+        commands.push(Do::Sizes);
+        let protocol = profiles.iter().find(|p| Some(p.id) == self.place.profile).map(|p| p.protocol);
+        if protocol == Some(Protocol::Sftp) {
+            commands.push(Do::Pack);
+            if archive_stem(&entry.name).is_some() && entry.kind == EntryKind::File {
+                commands.push(Do::Unpack);
+            }
+        }
+        if protocol == Some(Protocol::S3) && entry.kind == EntryKind::File {
+            commands.push(Do::PublicLink);
         }
         commands.push(Do::Delete);
         for command in commands {
@@ -815,7 +858,7 @@ impl Panel {
         {
             ui.copy_text(path);
         }
-        for command in [Do::NewDir, Do::Refresh] {
+        for command in [Do::NewDir, Do::Find, Do::Refresh] {
             if menu_item(ui, command.icon(), &command.label(), command.keys()) {
                 self.command(command, actions);
             }

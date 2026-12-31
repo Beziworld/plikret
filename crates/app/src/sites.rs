@@ -19,7 +19,9 @@ use crate::engine::{Command, Engine};
 use crate::icons::Icon;
 use crate::sidebar::{Row, place};
 use crate::theme::{palette, semibold};
-use crate::widgets::{Kind, Tone, button, button_if, caption, card, choice, field, hint, input, notice, switch, title};
+use crate::widgets::{
+    Kind, Tone, button, button_if, caption, card, choice, field, hint, input, named, notice, switch, title,
+};
 
 pub fn full_name(p: &Profile) -> String {
     if p.folder.is_empty() { p.name.clone() } else { format!("{}/{}", p.folder, p.name) }
@@ -194,7 +196,7 @@ impl Form {
         if self.login == Login::Key {
             caption(ui, &t!("app.key_file"));
             ui.horizontal(|ui| {
-                ui.add(input(&mut self.key).desired_width(ui.available_width() - 150.0));
+                named(ui.add(input(&mut self.key).desired_width(ui.available_width() - 150.0)), &t!("app.key_file"));
                 if button(ui, &t!("app.browse"), Kind::Secondary).clicked()
                     && let Some(file) = rfd::FileDialog::new().pick_file()
                 {
@@ -288,11 +290,19 @@ impl Sites {
                         card(ui, |ui| {
                             title(ui, &t!("app.sites_empty"));
                             hint(ui, &t!("app.sites_hint"));
+                            if profiles.is_empty() && button(ui, &t!("copies.have_copy"), Kind::Secondary).clicked() {
+                                actions.push(Action::Copies);
+                            }
                         });
                     }
                 });
             });
         });
+    }
+
+    /// Whether a form with possibly unsaved changes is open.
+    pub fn is_editing(&self) -> bool {
+        self.form.is_some()
     }
 
     /// Starts an empty profile.
@@ -313,7 +323,10 @@ impl Sites {
     }
 
     fn list(&mut self, ui: &mut Ui, engine: &Engine, profiles: &[Profile]) {
-        ui.add(input(&mut self.query).hint_text(t!("app.search")).desired_width(f32::INFINITY));
+        named(
+            ui.add(input(&mut self.query).hint_text(t!("app.search")).desired_width(f32::INFINITY)),
+            &t!("app.search"),
+        );
         let p = palette(ui.ctx());
         let current = self.form.as_ref().map(|f| f.profile.id);
         let mut opened = None;
